@@ -60,6 +60,7 @@ namespace TerraLume
     internal sealed class AiRail : Control
     {
         public event Action<AiProviderInfo> ProviderClicked;
+        public event Action<AiProviderInfo> ProviderOpenInNewTabRequested;
 
         private readonly ToolTip _tip = new ToolTip();
         private bool _dark;
@@ -118,7 +119,7 @@ namespace TerraLume
                 _hoverIdx = idx;
                 Cursor = idx >= 0 ? Cursors.Hand : Cursors.Default;
                 if (idx >= 0)
-                    _tip.SetToolTip(this, AiProviders.All[idx].Name + " — открыть сбоку");
+                    _tip.SetToolTip(this, AiProviders.All[idx].Name + " — сбоку (ПКМ / колёсико — в новой вкладке)");
                 else
                     _tip.SetToolTip(this, "");
                 Invalidate();
@@ -139,10 +140,37 @@ namespace TerraLume
         protected override void OnMouseClick(MouseEventArgs e)
         {
             base.OnMouseClick(e);
-            if (e.Button != MouseButtons.Left) return;
             int idx = HitTest(e.Location);
-            if (idx >= 0 && ProviderClicked != null)
-                ProviderClicked(AiProviders.All[idx]);
+            if (idx < 0) return;
+            AiProviderInfo info = AiProviders.All[idx];
+            if (e.Button == MouseButtons.Left && ProviderClicked != null)
+            {
+                ProviderClicked(info);
+            }
+            else if (e.Button == MouseButtons.Middle && ProviderOpenInNewTabRequested != null)
+            {
+                ProviderOpenInNewTabRequested(info);
+            }
+            else if (e.Button == MouseButtons.Right)
+            {
+                ContextMenuStrip menu = new ContextMenuStrip();
+                ToolStripMenuItem miNew = new ToolStripMenuItem("Открыть в новой вкладке");
+                miNew.Click += delegate
+                {
+                    if (ProviderOpenInNewTabRequested != null)
+                        ProviderOpenInNewTabRequested(info);
+                };
+                ToolStripMenuItem miSide = new ToolStripMenuItem("Открыть в боковой панели");
+                miSide.Click += delegate
+                {
+                    if (ProviderClicked != null)
+                        ProviderClicked(info);
+                };
+                menu.Items.Add(miNew);
+                menu.Items.Add(miSide);
+                menu.Closed += delegate { BeginInvoke((Action)(delegate { menu.Dispose(); })); };
+                menu.Show(this, e.Location);
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)

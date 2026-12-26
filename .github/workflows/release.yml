@@ -13,7 +13,7 @@ on:
       notes:
         description: "Что нового в обновлении"
         required: false
-        default: "Обновление TerraLume."
+        default: ""
         type: string
 
 permissions:
@@ -35,7 +35,10 @@ jobs:
             $notes = "${{ github.event.inputs.notes }}"
           } else {
             $ver = "${{ github.ref_name }}".TrimStart("v")
-            $notes = "TerraLume v$ver"
+            $notes = ""
+          }
+          if ([string]::IsNullOrWhiteSpace($notes)) {
+            $notes = "TerraLume v$ver — обновление браузера."
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -55,8 +58,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: TerraLume ${{ steps.meta.outputs.tag }}
-          body: ${{ steps.meta.outputs.notes }}
+          name: TerraLume
+          body_path: RELEASE_NOTES.md
           make_latest: "true"
           files: |
             release/TerraLume.exe

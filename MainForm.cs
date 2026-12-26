@@ -85,6 +85,7 @@ namespace TerraLume
         private const string HomeUrl = "terralume://home";
         private const string SettingsUrl = "terralume://settings";
         private const string HistoryUrl = "terralume://history";
+        private const string AiUrl = "terralume://ai";
 
         // Native Win32 helpers for frameless Chrome-style window with shadow, rounded corners & edge resize
         [DllImport("user32.dll")]
@@ -527,6 +528,11 @@ namespace TerraLume
                 EnsureLeftDockOrder();
                 await _aiPanel.ShowProviderAsync(info);
             };
+            _aiRail.ProviderOpenInNewTabRequested += delegate (AiProviderInfo info)
+            {
+                if (info != null && !string.IsNullOrEmpty(info.Url))
+                    BeginInvoke((Action)(delegate { AddTab(info.Url, true); }));
+            };
             _aiPanel.CloseRequested += delegate { CloseAiPanel(); };
             _vpnPanel.CloseRequested += delegate { CloseAiPanel(); };
             _aiPanel.OpenInNewTabRequested += delegate (string url)
@@ -729,29 +735,17 @@ namespace TerraLume
                 _preFsWindowState = WindowState;
                 _preFsBounds = (WindowState == FormWindowState.Normal) ? Bounds : RestoreBounds;
                 _isFullscreen = true;
-                _tabStrip.Visible = false;
-                _searchRow.Visible = false;
-                _pinnedBar.Visible = false;
-                _loadBarBg.Visible = false;
-                _aiRail.Visible = false;
-                CloseAiPanel();
+                // На F11 скрываем только панель задач Windows — вкладки, поиск и панели браузера остаются на месте
                 Padding = Padding.Empty;
                 if (WindowState != FormWindowState.Normal)
                     WindowState = FormWindowState.Normal;
                 Bounds = Screen.FromControl(this).Bounds;
+                LayoutSearchRow();
                 PerformLayout();
             }
             else
             {
                 _isFullscreen = false;
-                if (!_showingWelcome)
-                {
-                    _tabStrip.Visible = true;
-                    _searchRow.Visible = true;
-                    _pinnedBar.Visible = _cfg.ShowPinnedBar;
-                    _loadBarBg.Visible = true;
-                    _aiRail.Visible = _cfg.ShowAiRail;
-                }
                 if (_preFsBounds.Width > 200 && _preFsBounds.Height > 150)
                     Bounds = _preFsBounds;
                 WindowState = _preFsWindowState;
@@ -2674,6 +2668,48 @@ namespace TerraLume
                     return;
                 }
 
+                if (host == "ai")
+                {
+                    string q = ExtractQueryParam(u != null ? u.Query : "", "q").Trim();
+                    tab.LogicalUrl = string.IsNullOrEmpty(q) ? AiUrl : (AiUrl + "?q=" + Uri.EscapeDataString(q));
+                    tab.Title = string.IsNullOrEmpty(q) ? "ИИ TerraLume" : (q + " — ИИ TerraLume");
+                    tab.SearchSeq++;
+                    int aiSeq = tab.SearchSeq;
+                    tab.ActiveSearchSeq = aiSeq;
+                    if (idx >= 0)
+                    {
+                        _tabStrip.SetTabTitle(idx, tab.Title);
+                        _tabStrip.SetTabFavicon(idx, CreateBrandIconBitmap());
+                    }
+                    AiOverviewResponse cachedAi = string.IsNullOrEmpty(q) ? null : SearchEngine.TryGetCachedAiOverview(q);
+                    tab.View.CoreWebView2.NavigateToString(SearchEngine.RenderAiTabHtml(q, cachedAi, _cfg));
+                    if (tab == CurrentTab())
+                    {
+                        Text = tab.Title + " — " + AppName;
+                        UpdateAddressBar(tab, true);
+                        tab.View.Focus();
+                    }
+                    if (!string.IsNullOrEmpty(q) && cachedAi == null)
+                    {
+                        Task<AiOverviewResponse> aiTask = Task.Factory.StartNew<AiOverviewResponse>(delegate
+                        {
+                            try
+                            {
+                                AiOverviewResponse util = SearchEngine.TryBuildUtilityAnswer(q);
+                                if (util != null)
+                                    return util;
+                                SearchResponse wr = SearchEngine.TryGetCachedWebResponse(q, 1);
+                                if (wr == null)
+                                    wr = SearchEngine.Search(q, 1);
+                                return SearchEngine.BuildAiOverview(q, wr);
+                            }
+                            catch { return null; }
+                        });
+                        PushSideAiWhenReady(tab, aiSeq, aiTask);
+                    }
+                    return;
+                }
+
                 if (host == "search")
                 {
                     string q = ExtractQueryParam(u != null ? u.Query : "", "q");
@@ -3632,7 +3668,9 @@ namespace TerraLume
         private static bool IsInternalSearchPage(BrowserTab tab)
         {
             if (tab == null || !tab.Ready || tab.View.IsDisposed) return false;
-            if (!string.IsNullOrEmpty(tab.LogicalUrl) && tab.LogicalUrl.StartsWith("terralume://search", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(tab.LogicalUrl) &&
+                (tab.LogicalUrl.StartsWith("terralume://search", StringComparison.OrdinalIgnoreCase)
+                 || tab.LogicalUrl.StartsWith("terralume://ai", StringComparison.OrdinalIgnoreCase)))
                 return true;
             string src = "";
             try { src = tab.View.CoreWebView2.Source ?? ""; } catch { }
@@ -3643,7 +3681,9 @@ namespace TerraLume
         private bool RestoreSearchLogicalUrlIfNeeded(BrowserTab tab, string q, int page)
         {
             if (tab == null || string.IsNullOrEmpty(q)) return false;
-            if (!string.IsNullOrEmpty(tab.LogicalUrl) && tab.LogicalUrl.StartsWith("terralume://search", StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(tab.LogicalUrl) &&
+                (tab.LogicalUrl.StartsWith("terralume://search", StringComparison.OrdinalIgnoreCase)
+                 || tab.LogicalUrl.StartsWith("terralume://ai", StringComparison.OrdinalIgnoreCase)))
                 return false;
             int pg = Math.Max(1, page);
             string restoredUrl = "terralume://search?q=" + Uri.EscapeDataString(q) + "&tab=web" + (pg > 1 ? "&page=" + pg : "");
@@ -3932,6 +3972,15 @@ namespace TerraLume
                         });
                         PushSideShopWhenReady(sourceTab, mySeq, t);
                     }
+                    return;
+                }
+
+                if (action == "open_ai_tab")
+                {
+                    object qObj;
+                    string q = msg.TryGetValue("query", out qObj) ? (Convert.ToString(qObj) ?? "").Trim() : "";
+                    string target = string.IsNullOrEmpty(q) ? AiUrl : (AiUrl + "?q=" + Uri.EscapeDataString(q));
+                    AddTab(target, true);
                     return;
                 }
 
