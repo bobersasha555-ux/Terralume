@@ -2,16 +2,15 @@ name: Release TerraLume
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - main
+    paths:
+      - "VERSION.txt"
+      - "RELEASE_NOTES.md"
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.1.6)"
-        required: true
-        type: string
-      notes:
-        description: "Release notes"
+        description: "Release version (optional, defaults to VERSION.txt)"
         required: false
         default: ""
         type: string
@@ -26,23 +25,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve version and notes
+      - name: Resolve version
         id: meta
         shell: pwsh
         run: |
+          $ver = ""
           if ("${{ github.event_name }}" -eq "workflow_dispatch") {
             $ver = "${{ github.event.inputs.version }}".Trim().TrimStart("v")
-            $notes = "${{ github.event.inputs.notes }}"
-          } else {
-            $ver = "${{ github.ref_name }}".TrimStart("v")
-            $notes = ""
           }
-          if ([string]::IsNullOrWhiteSpace($notes)) {
-            $notes = "TerraLume v$ver"
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            $ver = (Get-Content "VERSION.txt" -Raw -Encoding UTF8).Trim().TrimStart("v")
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "notes=$notes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build TerraLume.exe, TerraLumeSetup.exe & version.json
         shell: pwsh
@@ -50,17 +44,19 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\release" | Out-Null
           & "$env:GITHUB_WORKSPACE\build_release.ps1" `
             -Version "${{ steps.meta.outputs.version }}" `
-            -Notes "${{ steps.meta.outputs.notes }}" `
+            -Notes "TerraLume v${{ steps.meta.outputs.version }}" `
+            -DownloadUrl "https://github.com/bobersasha555-ux/Terralume/releases/download/Terralume/TerraLumeSetup.exe" `
             -OutDir "$env:GITHUB_WORKSPACE\release" `
             -NoDesktopCopy
 
-      - name: Publish GitHub Release
+      - name: Update Terralume Pre-release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: Terralume
           name: TerraLume
           body_path: RELEASE_NOTES.md
-          make_latest: "true"
+          prerelease: true
+          make_latest: "false"
           files: |
             release/TerraLume.exe
             release/TerraLumeSetup.exe
