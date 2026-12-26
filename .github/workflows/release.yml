@@ -7,11 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Версия релиза (например, 0.1.6)"
+        description: "Release version (e.g. 0.1.6)"
         required: true
         type: string
       notes:
-        description: "Что нового в обновлении"
+        description: "Release notes"
         required: false
         default: ""
         type: string
@@ -38,14 +38,14 @@ jobs:
             $notes = ""
           }
           if ([string]::IsNullOrWhiteSpace($notes)) {
-            $notes = "TerraLume v$ver — обновление браузера."
+            $notes = "TerraLume v$ver"
           }
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "notes=$notes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "notes=$notes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build TerraLume.exe, TerraLumeSetup.exe & version.json
-        shell: powershell
+        shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\release" | Out-Null
           & "$env:GITHUB_WORKSPACE\build_release.ps1" `

@@ -48,7 +48,7 @@ if (-not $NoDesktopCopy) {
 
 # 1) Сборка TerraLume.exe
 $outApp = Join-Path $relDir "TerraLume.exe"
-& $csc /nologo /target:winexe /optimize+ /platform:x64 `
+& $csc /nologo /codepage:65001 /target:winexe /optimize+ /platform:x64 `
     /win32icon:"$ico" `
     /out:"$outApp" `
     /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll `
@@ -70,7 +70,7 @@ if (-not $NoDesktopCopy) {
 
 # 2) Сборка TerraLumeSetup.exe (со встроенным TerraLume.exe)
 $outSetup = Join-Path $relDir "TerraLumeSetup.exe"
-& $csc /nologo /target:winexe /optimize+ /platform:x64 `
+& $csc /nologo /codepage:65001 /target:winexe /optimize+ /platform:x64 `
     /win32icon:"$ico" `
     /out:"$outSetup" `
     /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
