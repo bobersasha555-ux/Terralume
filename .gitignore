@@ -1,0 +1,11 @@
+bin/
+obj/
+release/
+sdk/
+.vs/
+*.user
+*.suo
+*.log
+*.tmp
+Thumbs.db
+.DS_Store

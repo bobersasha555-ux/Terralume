@@ -1,0 +1,64 @@
+name: Release TerraLume
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Версия релиза (например, 0.1.6)"
+        required: true
+        type: string
+      notes:
+        description: "Что нового в обновлении"
+        required: false
+        default: "Обновление TerraLume."
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and notes
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ github.event.inputs.version }}".Trim().TrimStart("v")
+            $notes = "${{ github.event.inputs.notes }}"
+          } else {
+            $ver = "${{ github.ref_name }}".TrimStart("v")
+            $notes = "TerraLume v$ver"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "notes=$notes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build TerraLume.exe, TerraLumeSetup.exe & version.json
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\release" | Out-Null
+          & "$env:GITHUB_WORKSPACE\build_release.ps1" `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -Notes "${{ steps.meta.outputs.notes }}" `
+            -OutDir "$env:GITHUB_WORKSPACE\release" `
+            -NoDesktopCopy
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: TerraLume ${{ steps.meta.outputs.tag }}
+          body: ${{ steps.meta.outputs.notes }}
+          make_latest: "true"
+          files: |
+            release/TerraLume.exe
+            release/TerraLumeSetup.exe
+            release/version.json

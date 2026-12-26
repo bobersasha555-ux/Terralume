@@ -1,0 +1,5784 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace TerraLume
+{
+    internal sealed class RoundedPanel : Panel
+    {
+        private bool _focused;
+        public int Radius = 18;
+        public Color FillNormal = Color.FromArgb(241, 243, 244);
+        public Color FillFocused = Color.White;
+        public Color FocusBorder = Color.FromArgb(15, 118, 110);
+
+        public bool IsInputFocused
+        {
+            get { return _focused; }
+            set { _focused = value; Invalidate(); }
+        }
+
+        public RoundedPanel()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Color.White;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+
+            Rectangle rect = new Rectangle(1, 1, Width - 3, Height - 3);
+            int d = Math.Max(2, Radius * 2);
+            using (GraphicsPath path = new GraphicsPath())
+            {
+                path.AddArc(rect.Left, rect.Top, d, d, 180, 90);
+                path.AddArc(rect.Right - d, rect.Top, d, d, 270, 90);
+                path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+                path.AddArc(rect.Left, rect.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+
+                Color fill = _focused ? FillFocused : FillNormal;
+                using (SolidBrush br = new SolidBrush(fill))
+                    g.FillPath(br, path);
+
+                if (_focused)
+                {
+                    using (Pen pen = new Pen(FocusBorder, 1.6f))
+                        g.DrawPath(pen, path);
+                }
+            }
+        }
+    }
+
+    internal sealed class BrowserTab
+    {
+        public WebView2 View;
+        public bool Ready;
+        public string LogicalUrl = "terralume://newtab";
+        public string PendingUrl = "";
+        public string Title = "Новая вкладка";
+        public bool Loading;
+        public int SearchSeq;
+        public int ActiveSearchSeq;
+        public readonly Stack<string> BackStack = new Stack<string>();
+        public readonly Stack<string> ForwardStack = new Stack<string>();
+        public bool IsNavigatingHistory;
+    }
+
+    internal sealed class MainForm : Form
+    {
+        private const string AppName = "TerraLume";
+        private const string NewTabUrl = "terralume://newtab";
+        private const string HomeUrl = "terralume://home";
+        private const string SettingsUrl = "terralume://settings";
+        private const string HistoryUrl = "terralume://history";
+
+        // Native Win32 helpers for frameless Chrome-style window with shadow, rounded corners & edge resize
+        [DllImport("user32.dll")]
+        private static extern bool ReleaseCapture();
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, [MarshalAs(UnmanagedType.LPWStr)] string lParam);
+        private const int EM_SETCUEBANNER = 0x1501;
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS pMarInset);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MARGINS { public int Left, Right, Top, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NCCALCSIZE_PARAMS { public RECT rgrc0, rgrc1, rgrc2; public IntPtr lppos; }
+
+        private const int WM_NCLBUTTONDOWN = 0xA1;
+        private const int WM_NCCALCSIZE = 0x83;
+        private const int WM_NCHITTEST = 0x84;
+        private const int HTCAPTION = 2;
+        private const int HTLEFT = 10;
+        private const int HTRIGHT = 11;
+        private const int HTTOP = 12;
+        private const int HTTOPLEFT = 13;
+        private const int HTTOPRIGHT = 14;
+        private const int HTBOTTOM = 15;
+        private const int HTBOTTOMLEFT = 16;
+        private const int HTBOTTOMRIGHT = 17;
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWCP_ROUND = 2;
+        private const int ResizeBorder = 6;
+
+        private static readonly Regex HostRe = new Regex(
+            @"^(?:localhost|(?:[a-z0-9-]+\.)+[a-z]{2,}|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?(?:[/?#].*)?$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private readonly TabStrip _tabStrip;
+        private readonly PinnedBar _pinnedBar;
+        private readonly List<PinnedItem> _pinnedItems;
+        private readonly Panel _searchRow;
+        private readonly Button _backBtn;
+        private readonly Button _fwdBtn;
+        private readonly Button _reloadBtn;
+        private readonly Button _menuBtn;
+        private readonly RoundedPanel _addrWrap;
+        private readonly TextBox _addressBar;
+        private readonly Panel _loadBarBg;
+        private readonly Panel _loadBarFill;
+        private readonly Panel _contentHost;
+        private readonly AiRail _aiRail;
+        private readonly AiSidePanel _aiPanel;
+        private readonly VpnSidePanel _vpnPanel;
+        private readonly LocalProxyBridge _proxyBridge;
+        private readonly Panel _aiSplitter;
+        private bool _aiDragging;
+        private int _aiDragStartX;
+        private int _aiDragStartW;
+        private readonly ContextMenuStrip _menu;
+        private readonly PictureBox _avatarBtn;
+        private readonly Label _avatarEmailLbl;
+        private readonly PictureBox _vpnBtn;
+        private readonly VpnPopover _vpnPopover;
+        private bool _vpnHover;
+        private readonly ProfilePopover _profilePopover;
+        private UserProfile _profile;
+        private WebView2 _welcomeView;
+        private bool _welcomeReady;
+        private bool _showingWelcome;
+
+        private readonly List<BrowserTab> _tabs = new List<BrowserTab>();
+        private WebView2 _homeView;
+        private bool _homeReady;
+        private bool _showingHome;
+        private readonly AppSettings _cfg;
+        private readonly SuggestionPopup _suggestPopup;
+        private readonly Timer _suggestTimer;
+        private readonly Timer _chatPollTimer;
+        private readonly Timer _mediaTimer;
+        private BrowserTab _mediaTab;
+        private bool _mediaDismissed;
+        private bool _mediaPollBusy;
+        private readonly NotifyIcon _trayIcon;
+        private long _lastNotifiedMsgId;
+        private readonly Dictionary<string, string> _pendingJpgSaves = new Dictionary<string, string>();
+        private readonly object _pendingJpgLock = new object();
+        private bool _chatPollSeeded;
+        private bool _chatPollBusy;
+        private string _lastNotifyPeer = "";
+        private bool _chatSoundEnabled = true;
+        private int _chatUnreadCount;
+        private int _suggestSeq;
+        private int _homeSuggestSeq;
+        private bool _suppressSuggest;
+        private bool _userEditingAddress;
+        private CoreWebView2Environment _env;
+        private readonly string _startArg;
+        private bool _closing;
+        private bool _isFullscreen;
+        private FormWindowState _preFsWindowState = FormWindowState.Normal;
+        private Rectangle _preFsBounds;
+
+        public MainForm(string startArg)
+        {
+            _startArg = startArg;
+            _cfg = AppSettings.Load();
+            Text = "Новая вкладка — " + AppName;
+            BackColor = Color.White;
+            Size = new Size(1220, 790);
+            MinimumSize = new Size(480, 360);
+            StartPosition = FormStartPosition.CenterScreen;
+            KeyPreview = true;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            // Вкладки (совмещены с кнопками управления окном — без отдельной панели заголовка)
+            _tabStrip = new TabStrip();
+            _tabStrip.Dock = DockStyle.Top;
+            _tabStrip.TabSelected += SelectTab;
+            _tabStrip.TabCloseRequested += CloseTab;
+            _tabStrip.TabRightClicked += OnTabRightClicked;
+            _tabStrip.TabMoved += OnTabMoved;
+            _tabStrip.NewTabRequested += delegate { if (_cfg.AllowNewTabs) AddTab(NewTabUrl, true); };
+            _tabStrip.SetShowNewTabButton(_cfg.AllowNewTabs);
+            _tabStrip.SetLogoImage(CreateBrandIconBitmap(64));
+            _tabStrip.HomeLogoClicked += delegate
+            {
+                ShowHome();
+            };
+            _tabStrip.WindowMinimizeRequested += delegate { WindowState = FormWindowState.Minimized; };
+            _tabStrip.WindowMaximizeRequested += ToggleMaximize;
+            _tabStrip.WindowCloseRequested += delegate { Close(); };
+            _tabStrip.EmptySpaceDragRequested += delegate
+            {
+                ReleaseCapture();
+                SendMessage(Handle, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            };
+            _tabStrip.EmptySpaceDoubleClickRequested += ToggleMaximize;
+
+            // Одна поисковая строка
+            _searchRow = new Panel();
+            _searchRow.Dock = DockStyle.Top;
+            _searchRow.Height = 62;
+            _searchRow.BackColor = Color.White;
+            _searchRow.Paint += delegate (object s, PaintEventArgs e)
+            {
+                Color lineCol = _cfg.IsDark ? Color.FromArgb(60, 64, 67) : Color.FromArgb(229, 231, 235);
+                using (Pen p = new Pen(lineCol, 1))
+                    e.Graphics.DrawLine(p, 0, _searchRow.Height - 1, _searchRow.Width, _searchRow.Height - 1);
+            };
+
+            _backBtn = MakeNavButton("←", "Назад (Alt+←)");
+            _backBtn.Location = new Point(10, 10);
+            _backBtn.Click += delegate { if (!_showingHome) GoBackTab(CurrentTab()); };
+
+            _fwdBtn = MakeNavButton("→", "Вперёд (Alt+→)");
+            _fwdBtn.Location = new Point(44, 10);
+            _fwdBtn.Click += delegate { if (!_showingHome) GoForwardTab(CurrentTab()); };
+
+            _reloadBtn = MakeNavButton("↻", "Обновить (Ctrl+R)");
+            _reloadBtn.Location = new Point(78, 10);
+            _reloadBtn.Click += delegate
+            {
+                if (_showingHome)
+                {
+                    RefreshHomeContent();
+                    return;
+                }
+                ReloadTab(CurrentTab());
+            };
+
+            _menuBtn = MakeNavButton("⋮", "Меню");
+            _menuBtn.Font = new Font("Segoe UI", 14f, FontStyle.Bold);
+            _menuBtn.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+            _menuBtn.Location = new Point(_searchRow.Width - 42, 10);
+            _menuBtn.Click += ShowMenu;
+
+            // Аватарка профиля по центру верхней панели (показывается на Главной и Новой вкладке)
+            _avatarBtn = new PictureBox();
+            _avatarBtn.Size = new Size(34, 34);
+            _avatarBtn.SizeMode = PictureBoxSizeMode.StretchImage;
+            _avatarBtn.Cursor = Cursors.Hand;
+            _avatarBtn.Visible = false;
+            _avatarBtn.Location = new Point((_searchRow.Width - 34) / 2, 6);
+            _avatarBtn.Click += ShowProfileMenu;
+
+            _avatarEmailLbl = new Label();
+            _avatarEmailLbl.AutoSize = false;
+            _avatarEmailLbl.UseMnemonic = false;
+            _avatarEmailLbl.AutoEllipsis = true;
+            _avatarEmailLbl.TextAlign = ContentAlignment.TopCenter;
+            _avatarEmailLbl.Font = new Font("Segoe UI", 8f);
+            _avatarEmailLbl.Size = new Size(220, 18);
+            _avatarEmailLbl.Cursor = Cursors.Hand;
+            _avatarEmailLbl.Visible = false;
+            _avatarEmailLbl.Click += ShowProfileMenu;
+
+            // Круглый значок VPN (щит) справа от аватарки + плавно вылетающее окошко со всеми настройками VPN
+            _vpnPopover = new VpnPopover();
+            _vpnPopover.RouteStateChanged += delegate { UpdateVpnBtnTheme(); };
+            _vpnBtn = new PictureBox();
+            _vpnBtn.Size = new Size(34, 34);
+            _vpnBtn.Cursor = Cursors.Hand;
+            _vpnBtn.BackColor = Color.Transparent;
+            ToolTip vpnTip = new ToolTip();
+            vpnTip.SetToolTip(_vpnBtn, "VPN");
+            _vpnBtn.MouseEnter += delegate { _vpnHover = true; _vpnBtn.Invalidate(); };
+            _vpnBtn.MouseLeave += delegate { _vpnHover = false; _vpnBtn.Invalidate(); };
+            _vpnBtn.Paint += PaintVpnIcon;
+            _vpnBtn.Click += async delegate
+            {
+                await _vpnPopover.ToggleFromAnchorAsync(_vpnBtn, this);
+            };
+
+            _profilePopover = new ProfilePopover();
+            _profilePopover.SwitchAccountRequested += delegate (UserProfile target)
+            {
+                BeginInvoke((Action)(delegate { SwitchToAccount(target); }));
+            };
+            _profilePopover.GoogleChooserRequested += delegate
+            {
+                BeginInvoke((Action)(delegate { OpenGoogleSignInWindow(false); }));
+            };
+            _profilePopover.AddAccountRequested += delegate
+            {
+                BeginInvoke((Action)(delegate { OpenGoogleSignInWindow(true); }));
+            };
+            _profilePopover.PickAvatarRequested += delegate
+            {
+                BeginInvoke((Action)(delegate { ChooseCustomAvatar(); }));
+            };
+            _profilePopover.AccountSettingsRequested += delegate
+            {
+                BeginInvoke((Action)(delegate { OpenAccountSettingsDialog(); }));
+            };
+            _profilePopover.SignOutRequested += delegate
+            {
+                BeginInvoke((Action)(delegate { SignOutUser(); }));
+            };
+
+            _searchRow.Resize += delegate { LayoutSearchRow(); };
+
+            _addrWrap = new RoundedPanel();
+            _addrWrap.Location = new Point(116, 8);
+            _addrWrap.Size = new Size(Math.Max(120, _searchRow.Width - 166), 36);
+            _addrWrap.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+
+            _addressBar = new TextBox();
+            _addressBar.BorderStyle = BorderStyle.None;
+            _addressBar.Font = new Font("Segoe UI", 10.5f);
+            _addressBar.BackColor = Color.FromArgb(241, 243, 244);
+            _addressBar.ForeColor = Color.FromArgb(32, 33, 36);
+            _addressBar.Location = new Point(20, 9);
+            _addressBar.Width = _addrWrap.Width - 40;
+            _addressBar.Anchor = AnchorStyles.Left;
+            _addressBar.GotFocus += delegate
+            {
+                _addrWrap.IsInputFocused = true;
+                _addressBar.BackColor = _addrWrap.FillFocused;
+                BeginInvoke((Action)(delegate
+                {
+                    if (_addressBar.Focused && !_userEditingAddress)
+                        _addressBar.SelectAll();
+                }));
+            };
+            _addressBar.HandleCreated += delegate
+            {
+                try { SendMessage(_addressBar.Handle, EM_SETCUEBANNER, 1, "Адресная строка"); } catch { }
+            };
+            _addressBar.LostFocus += delegate
+            {
+                _addrWrap.IsInputFocused = false;
+                _addressBar.BackColor = _addrWrap.FillNormal;
+                // Небольшая задержка, чтобы клик по элементу списка успел сработать
+                BeginInvoke((Action)(delegate
+                {
+                    if (!_addressBar.Focused && !(_suggestPopup.IsPopupVisible && _suggestPopup.Bounds.Contains(Cursor.Position)))
+                    {
+                        _userEditingAddress = false;
+                        _suggestPopup.HideNoFocus();
+                    }
+                }));
+            };
+            _addressBar.TextChanged += delegate
+            {
+                if (!_suppressSuggest && _addressBar.Focused)
+                {
+                    _userEditingAddress = true;
+                    // 1) МГНОВЕННЫЙ показ локальных + кэшированных подсказок (0 мс!)
+                    ShowInstantSuggestions();
+                    // 2) Короткий debounce (45 мс) для живого запроса в сеть
+                    _suggestTimer.Stop();
+                    _suggestTimer.Start();
+                }
+            };
+            _addressBar.MouseDown += delegate
+            {
+                BeginInvoke((Action)(delegate
+                {
+                    if (_addressBar.Focused && !_userEditingAddress)
+                        ShowHistoryDropdown();
+                }));
+            };
+            _addressBar.KeyDown += delegate (object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Down && !_suggestPopup.IsPopupVisible)
+                {
+                    e.SuppressKeyPress = true;
+                    ShowHistoryDropdown();
+                }
+                else if (e.KeyCode == Keys.Down && _suggestPopup.IsPopupVisible)
+                {
+                    e.SuppressKeyPress = true;
+                    _suggestPopup.MoveSelection(1);
+                }
+                else if (e.KeyCode == Keys.Up && _suggestPopup.IsPopupVisible)
+                {
+                    e.SuppressKeyPress = true;
+                    _suggestPopup.MoveSelection(-1);
+                }
+                else if (e.KeyCode == Keys.Escape)
+                {
+                    e.SuppressKeyPress = true;
+                    if (_suggestPopup.IsPopupVisible)
+                    {
+                        DismissSuggestions();
+                        _userEditingAddress = false;
+                        UpdateAddressBar(CurrentTab(), true);
+                    }
+                    else if (!_showingHome)
+                    {
+                        ShowHome();
+                    }
+                }
+                else if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    _userEditingAddress = false;
+                    if (_suggestPopup.IsPopupVisible)
+                    {
+                        SuggestItem chosen = _suggestPopup.GetSelectedItem();
+                        if (chosen != null)
+                        {
+                            DismissSuggestions();
+                            ChooseSuggestion(chosen);
+                            return;
+                        }
+                    }
+                    DismissSuggestions();
+                    SubmitAddress();
+                }
+                else if (e.Control && e.KeyCode == Keys.Back)
+                {
+                    e.SuppressKeyPress = true;
+                    e.Handled = true;
+                    DeletePreviousWord(_addressBar);
+                }
+            };
+            _addrWrap.Controls.Add(_addressBar);
+
+            _searchRow.Controls.Add(_backBtn);
+            _searchRow.Controls.Add(_fwdBtn);
+            _searchRow.Controls.Add(_reloadBtn);
+            _searchRow.Controls.Add(_addrWrap);
+            _searchRow.Controls.Add(_avatarBtn);
+            _searchRow.Controls.Add(_avatarEmailLbl);
+            _searchRow.Controls.Add(_vpnBtn);
+            _searchRow.Controls.Add(_menuBtn);
+
+            // Тонкая полоса загрузки
+            _loadBarBg = new Panel { Dock = DockStyle.Top, Height = 2, BackColor = Color.White };
+            _loadBarFill = new Panel { Location = new Point(0, 0), Height = 2, Width = 0, BackColor = Color.FromArgb(15, 118, 110) };
+            _loadBarBg.Controls.Add(_loadBarFill);
+
+            // Панель закреплённых вкладок (чуть ниже строки поиска)
+            _pinnedItems = PinnedStore.Load();
+            _pinnedBar = new PinnedBar();
+            _pinnedBar.Dock = DockStyle.Top;
+            _pinnedBar.ItemClicked += OnPinnedClicked;
+            _pinnedBar.PinCurrentRequested += delegate { PinTab(CurrentTab()); };
+            _pinnedBar.UnpinRequested += UnpinItem;
+            _pinnedBar.SetItems(_pinnedItems);
+            LoadPinnedIconsAsync();
+
+            // Контейнер вкладок
+            _contentHost = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
+
+            // Локальный прокси-мост для мгновенного VPN/прокси только внутри TerraLume (без перезапуска и без влияния на Windows)
+            _proxyBridge = new LocalProxyBridge();
+            _proxyBridge.Start();
+            List<ProxyServer> savedProxies = ProxyStore.Load();
+
+            // Левая панель выбора ИИ (Gemini / DeepSeek / ChatGPT / Perplexity) + выдвижной боковой чат
+            _aiRail = new AiRail();
+            _aiRail.Visible = false;
+            _aiPanel = new AiSidePanel();
+            _aiPanel.Visible = false;
+            _vpnPanel = new VpnSidePanel();
+            _vpnPanel.Visible = false;
+            _vpnPanel.Initialize(_proxyBridge, _cfg, savedProxies);
+            _vpnPopover.Initialize(_proxyBridge, _cfg, savedProxies);
+            _vpnPanel.RouteStateChanged += delegate { UpdateVpnBtnTheme(); };
+            _aiSplitter = new Panel { Dock = DockStyle.Left, Width = 5, Visible = false, Cursor = Cursors.SizeWE };
+            _aiSplitter.MouseDown += delegate (object s, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                _aiDragging = true;
+                _aiDragStartX = Cursor.Position.X;
+                _aiDragStartW = _aiPanel.Width;
+                _aiSplitter.Capture = true;
+            };
+            _aiSplitter.MouseMove += delegate
+            {
+                if (!_aiDragging) return;
+                int nw = _aiDragStartW + (Cursor.Position.X - _aiDragStartX);
+                int maxW = Math.Max(340, Math.Min(760, ClientSize.Width - 260));
+                _aiPanel.Width = Math.Max(280, Math.Min(maxW, nw));
+            };
+            _aiSplitter.MouseUp += delegate
+            {
+                _aiDragging = false;
+                _aiSplitter.Capture = false;
+            };
+
+            _aiRail.ProviderClicked += async delegate (AiProviderInfo info)
+            {
+                if (_aiPanel.Visible && string.Equals(_aiPanel.ActiveProviderId, info.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    CloseAiPanel();
+                    return;
+                }
+                _vpnPanel.HidePanel();
+                _aiRail.SetActiveProvider(info.Id);
+                _aiSplitter.Visible = true;
+                EnsureLeftDockOrder();
+                await _aiPanel.ShowProviderAsync(info);
+            };
+            _aiPanel.CloseRequested += delegate { CloseAiPanel(); };
+            _vpnPanel.CloseRequested += delegate { CloseAiPanel(); };
+            _aiPanel.OpenInNewTabRequested += delegate (string url)
+            {
+                BeginInvoke((Action)(delegate { AddTab(url, true); }));
+            };
+            _vpnPanel.OpenUrlInTabRequested += delegate (string url)
+            {
+                BeginInvoke((Action)(delegate { AddTab(url, true); }));
+            };
+
+            Controls.Add(_contentHost);
+            Controls.Add(_aiSplitter);
+            Controls.Add(_aiPanel);
+            Controls.Add(_vpnPanel);
+            Controls.Add(_aiRail);
+            Controls.Add(_loadBarBg);
+            Controls.Add(_pinnedBar);
+            Controls.Add(_searchRow);
+            Controls.Add(_tabStrip);
+            EnsureLeftDockOrder();
+
+            // Меню "⋮" (как в Chrome)
+            _menu = new ContextMenuStrip();
+            _menu.ShowImageMargin = false;
+            _menu.Font = new Font("Segoe UI", 9.75f);
+            _menu.BackColor = Color.White;
+            ToolStripMenuItem openFileItem = new ToolStripMenuItem("Открыть файл…	Ctrl+O");
+            openFileItem.Padding = new Padding(12, 4, 24, 4);
+            openFileItem.Click += delegate { OpenFileInBrowser(); };
+            _menu.Items.Add(openFileItem);
+            _menu.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem settingsItem = new ToolStripMenuItem("Настройки");
+            settingsItem.Padding = new Padding(12, 4, 24, 4);
+            settingsItem.Click += delegate { OpenSettings(); };
+            _menu.Items.Add(settingsItem);
+
+            // Перетаскивание файлов прямо в окно браузера
+            AllowDrop = true;
+            DragEnter += delegate (object s, DragEventArgs de)
+            {
+                if (de.Data != null && de.Data.GetDataPresent(DataFormats.FileDrop))
+                    de.Effect = DragDropEffects.Copy;
+            };
+            DragDrop += delegate (object s, DragEventArgs de)
+            {
+                if (de.Data == null || !de.Data.GetDataPresent(DataFormats.FileDrop))
+                    return;
+                string[] files = de.Data.GetData(DataFormats.FileDrop) as string[];
+                if (files == null || files.Length == 0) return;
+                OpenLocalPaths(files);
+            };
+
+            // Поповер быстрых подсказок для адресной строки
+            _suggestPopup = new SuggestionPopup();
+            _suggestPopup.ItemChosen += ChooseSuggestion;
+            _suggestTimer = new Timer();
+            _suggestTimer.Interval = 1;
+            _suggestTimer.Tick += delegate
+            {
+                _suggestTimer.Stop();
+                TriggerRemoteSuggestions();
+            };
+
+            // Системное уведомление и звук при новых входящих сообщениях (даже если открыта другая вкладка)
+            _trayIcon = new NotifyIcon();
+            _trayIcon.Text = AppName;
+            try { _trayIcon.Icon = Icon ?? Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            _trayIcon.Visible = true;
+            _trayIcon.BalloonTipClicked += delegate { OpenChatFromNotification(); };
+            _trayIcon.Click += delegate
+            {
+                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                Activate();
+            };
+
+            _chatPollTimer = new Timer();
+            _chatPollTimer.Interval = 4000;
+            _chatPollTimer.Tick += delegate { PollIncomingMessagesBackground(); };
+            _chatPollTimer.Start();
+
+            _mediaTimer = new Timer();
+            _mediaTimer.Interval = 1000;
+            _mediaTimer.Tick += delegate { PollActiveMediaTabAsync(); };
+            _mediaTimer.Start();
+
+            // Создаём первую вкладку сразу при открытии окна
+            ApplyThemeToUI(false);
+            try { Microsoft.Win32.SystemEvents.UserPreferenceChanged += OnSystemPrefChanged; } catch { }
+            Shown += OnFirstShown;
+            Move += delegate { _suggestPopup.HideNoFocus(); };
+            Deactivate += delegate
+            {
+                // Не закрываем подсказки при показе собственного non-activating popup
+                BeginInvoke((Action)(delegate
+                {
+                    if (Form.ActiveForm == null)
+                        _suggestPopup.HideNoFocus();
+                }));
+            };
+            Resize += delegate { _suggestPopup.HideNoFocus(); UpdateMaximizedPadding(); };
+            FormClosing += delegate
+            {
+                _closing = true;
+                try { Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnSystemPrefChanged; } catch { }
+                try { _chatPollTimer.Stop(); _chatPollTimer.Dispose(); } catch { }
+                try { _mediaTimer.Stop(); _mediaTimer.Dispose(); } catch { }
+                try { _trayIcon.Visible = false; _trayIcon.Dispose(); } catch { }
+                _suggestPopup.HideNoFocus();
+                _suggestPopup.Dispose();
+                try { _profilePopover.HideImmediate(); _profilePopover.Dispose(); } catch { }
+                try { _aiPanel.DisposeViews(); } catch { }
+                try { _proxyBridge.Stop(); } catch { }
+                _cfg.Save();
+            };
+        }
+
+        private static bool IsWordChar(char c)
+        {
+            return char.IsLetterOrDigit(c) || c == '_';
+        }
+
+        private static void DeletePreviousWord(TextBox tb)
+        {
+            string text = tb.Text;
+            int selStart = tb.SelectionStart;
+            int selLen = tb.SelectionLength;
+
+            if (selLen > 0)
+            {
+                tb.Text = text.Remove(selStart, selLen);
+                tb.SelectionStart = selStart;
+                return;
+            }
+
+            if (selStart <= 0 || text.Length == 0)
+                return;
+
+            int pos = selStart;
+            // Сначала пропускаем пробелы перед курсором
+            while (pos > 0 && char.IsWhiteSpace(text[pos - 1]))
+                pos--;
+
+            if (pos > 0)
+            {
+                bool word = IsWordChar(text[pos - 1]);
+                if (word)
+                {
+                    while (pos > 0 && IsWordChar(text[pos - 1]))
+                        pos--;
+                }
+                else
+                {
+                    while (pos > 0 && !char.IsWhiteSpace(text[pos - 1]) && !IsWordChar(text[pos - 1]))
+                        pos--;
+                }
+            }
+
+            tb.Text = text.Remove(pos, selStart - pos);
+            tb.SelectionStart = pos;
+        }
+
+        private void ToggleMaximize()
+        {
+            if (WindowState == FormWindowState.Maximized)
+                WindowState = FormWindowState.Normal;
+            else
+                WindowState = FormWindowState.Maximized;
+            UpdateMaximizedPadding();
+        }
+
+        private void UpdateMaximizedPadding()
+        {
+            if (_isFullscreen)
+            {
+                _tabStrip.SetMaximized(true);
+                Padding = Padding.Empty;
+                return;
+            }
+            bool max = (WindowState == FormWindowState.Maximized);
+            _tabStrip.SetMaximized(max);
+            // При максимизации у Windows frameless окна рамка на 7-8px выходит за экран
+            Padding = max ? new Padding(7, 7, 7, 7) : Padding.Empty;
+        }
+
+        private void ToggleFullscreen()
+        {
+            SetFullscreen(!_isFullscreen);
+        }
+
+        private void SetFullscreen(bool enable)
+        {
+            if (_isFullscreen == enable) return;
+            _suggestPopup.HideNoFocus();
+            if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
+            if (_profilePopover != null) _profilePopover.HideImmediate();
+
+            if (enable)
+            {
+                _preFsWindowState = WindowState;
+                _preFsBounds = (WindowState == FormWindowState.Normal) ? Bounds : RestoreBounds;
+                _isFullscreen = true;
+                _tabStrip.Visible = false;
+                _searchRow.Visible = false;
+                _pinnedBar.Visible = false;
+                _loadBarBg.Visible = false;
+                _aiRail.Visible = false;
+                CloseAiPanel();
+                Padding = Padding.Empty;
+                if (WindowState != FormWindowState.Normal)
+                    WindowState = FormWindowState.Normal;
+                Bounds = Screen.FromControl(this).Bounds;
+                PerformLayout();
+            }
+            else
+            {
+                _isFullscreen = false;
+                if (!_showingWelcome)
+                {
+                    _tabStrip.Visible = true;
+                    _searchRow.Visible = true;
+                    _pinnedBar.Visible = _cfg.ShowPinnedBar;
+                    _loadBarBg.Visible = true;
+                    _aiRail.Visible = _cfg.ShowAiRail;
+                }
+                if (_preFsBounds.Width > 200 && _preFsBounds.Height > 150)
+                    Bounds = _preFsBounds;
+                WindowState = _preFsWindowState;
+                UpdateMaximizedPadding();
+                LayoutSearchRow();
+                PerformLayout();
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Program.SaveMainHwnd(Handle);
+            try
+            {
+                int pref = DWMWCP_ROUND;
+                DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
+                MARGINS m = new MARGINS { Left = 0, Right = 0, Top = 1, Bottom = 0 };
+                DwmExtendFrameIntoClientArea(Handle, ref m);
+            }
+            catch { }
+        }
+
+        private void RestoreExistingWindow()
+        {
+            try
+            {
+                if (!Visible) Show();
+                if (WindowState == FormWindowState.Minimized)
+                    WindowState = FormWindowState.Normal;
+                bool wasTop = TopMost;
+                TopMost = true;
+                BringToFront();
+                Activate();
+                TopMost = wasTop;
+            }
+            catch { }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (Program.WM_SHOW_EXISTING != 0 && (uint)m.Msg == Program.WM_SHOW_EXISTING)
+            {
+                RestoreExistingWindow();
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (m.Msg == Program.WM_COPYDATA && m.LParam != IntPtr.Zero)
+            {
+                try
+                {
+                    Program.COPYDATASTRUCT cds = (Program.COPYDATASTRUCT)Marshal.PtrToStructure(m.LParam, typeof(Program.COPYDATASTRUCT));
+                    if (cds.dwData == new IntPtr(1) && cds.cbData > 0 && cds.lpData != IntPtr.Zero)
+                    {
+                        byte[] buf = new byte[cds.cbData];
+                        Marshal.Copy(cds.lpData, buf, 0, cds.cbData);
+                        string arg = System.Text.Encoding.UTF8.GetString(buf).Trim();
+                        if (!string.IsNullOrEmpty(arg))
+                        {
+                            RestoreExistingWindow();
+                            AddTab(arg, true);
+                        }
+                    }
+                }
+                catch { }
+                m.Result = new IntPtr(1);
+                return;
+            }
+            if (m.Msg == WM_NCCALCSIZE && m.WParam != IntPtr.Zero)
+            {
+                // Полностью убираем верхнюю системную полосу заголовка, сохраняя тень и Snap
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (m.Msg == WM_NCHITTEST && !_isFullscreen && WindowState == FormWindowState.Normal)
+            {
+                base.WndProc(ref m);
+                int lp = m.LParam.ToInt32();
+                int x = (short)(lp & 0xFFFF);
+                int y = (short)((lp >> 16) & 0xFFFF);
+                Point pt = PointToClient(new Point(x, y));
+                bool left = pt.X <= ResizeBorder;
+                bool right = pt.X >= ClientSize.Width - ResizeBorder;
+                bool top = pt.Y <= ResizeBorder;
+                bool bottom = pt.Y >= ClientSize.Height - ResizeBorder;
+                if (top && left) { m.Result = (IntPtr)HTTOPLEFT; return; }
+                if (top && right) { m.Result = (IntPtr)HTTOPRIGHT; return; }
+                if (bottom && left) { m.Result = (IntPtr)HTBOTTOMLEFT; return; }
+                if (bottom && right) { m.Result = (IntPtr)HTBOTTOMRIGHT; return; }
+                if (left) { m.Result = (IntPtr)HTLEFT; return; }
+                if (right) { m.Result = (IntPtr)HTRIGHT; return; }
+                if (top) { m.Result = (IntPtr)HTTOP; return; }
+                if (bottom) { m.Result = (IntPtr)HTBOTTOM; return; }
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        private Button MakeNavButton(string text, string tip)
+        {
+            Button b = new Button();
+            b.Text = "";
+            b.Tag = text;
+            b.Size = new Size(32, 32);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 0;
+            b.FlatAppearance.MouseOverBackColor = Color.FromArgb(241, 243, 244);
+            b.FlatAppearance.MouseDownBackColor = Color.FromArgb(224, 226, 229);
+            b.BackColor = Color.White;
+            b.ForeColor = Color.FromArgb(95, 99, 104);
+            b.Font = new Font("Segoe UI", 11.5f);
+            b.Cursor = Cursors.Hand;
+            b.TabStop = false;
+            b.Paint += delegate (object s, PaintEventArgs e)
+            {
+                string glyph = Convert.ToString(b.Tag) ?? "";
+                bool dark = _cfg != null && _cfg.IsDark;
+                Color col;
+                if (dark)
+                    col = b.Enabled ? Color.White : Color.FromArgb(145, 255, 255, 255);
+                else
+                    col = b.Enabled ? Color.FromArgb(60, 64, 67) : Color.FromArgb(180, 184, 190);
+                e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                using (SolidBrush br = new SolidBrush(col))
+                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                {
+                    e.Graphics.DrawString(glyph, b.Font, br, new RectangleF(0, 0, b.Width, b.Height), sf);
+                }
+            };
+            ToolTip tt = new ToolTip();
+            tt.SetToolTip(b, tip);
+            return b;
+        }
+
+        private void ShowMenu(object sender, EventArgs e)
+        {
+            Point pt = new Point(_menuBtn.Width - _menu.PreferredSize.Width, _menuBtn.Height + 2);
+            _menu.Show(_menuBtn, pt);
+        }
+
+        public void OpenSettings()
+        {
+            for (int i = 0; i < _tabs.Count; i++)
+            {
+                if (string.Equals(_tabs[i].LogicalUrl.TrimEnd('/'), SettingsUrl, StringComparison.OrdinalIgnoreCase))
+                {
+                    SelectTab(i);
+                    return;
+                }
+            }
+            AddTab(SettingsUrl, true);
+        }
+
+        private async void OnFirstShown(object sender, EventArgs e)
+        {
+            // Прогреваем TLS-соединение для быстрых подсказок в фоне (0 мс задержки старта)
+            AutocompleteService.WarmUp();
+            SearchEngine.WarmUp();
+            AutoUpdater.CheckInBackground(this, false);
+            try
+            {
+                string userData = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "TerraLume", "webview2_profile");
+                Directory.CreateDirectory(userData);
+                CoreWebView2EnvironmentOptions opts = new CoreWebView2EnvironmentOptions(
+                    "--disable-features=msEdgeSidebarV2,TranslateUI,OptimizationHints --proxy-server=http://127.0.0.1:" + _proxyBridge.Port + " --proxy-bypass-list=<-loopback>");
+                _env = await CoreWebView2Environment.CreateAsync(null, userData, opts);
+                _aiPanel.SetEnvironment(_env);
+                _vpnPanel.SetEnvironment(_env);
+                _vpnPopover.SetEnvironment(_env);
+                await EnsureHomeViewAsync();
+                _profile = AuthService.LoadProfile();
+                if (_profile == null)
+                {
+                    await ShowWelcomeAsync("");
+                    return;
+                }
+                _aiRail.Visible = true;
+                UpdateAvatarUI();
+                if (!string.IsNullOrEmpty(_profile.Username))
+                {
+                    string uCopy = _profile.Username;
+                    string nCopy = _profile.Name;
+                    Task.Factory.StartNew(delegate { ChatBackend.RegisterOrTouchUser(uCopy, nCopy); });
+                }
+                if (string.IsNullOrEmpty(_startArg))
+                {
+                    ShowHome();
+                }
+                else
+                {
+                    string initial = ParseInput(_startArg);
+                    if (string.Equals(initial, HomeUrl, StringComparison.OrdinalIgnoreCase))
+                        ShowHome();
+                    else
+                        AddTab(initial, true);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "Не удалось запустить WebView2 Runtime:\n" + ex.Message,
+                    AppName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private async Task ShowWelcomeAsync(string statusMsg)
+        {
+            _showingWelcome = true;
+            _showingHome = false;
+            DismissSuggestions();
+            _tabStrip.Visible = false;
+            _searchRow.Visible = false;
+            _pinnedBar.Visible = false;
+            _loadBarBg.Visible = false;
+            _aiRail.Visible = false;
+            CloseAiPanel();
+            Text = "Добро пожаловать — " + AppName;
+
+            for (int i = 0; i < _tabs.Count; i++)
+                _tabs[i].View.Visible = false;
+            if (_homeView != null && !_homeView.IsDisposed)
+                _homeView.Visible = false;
+
+            if (_welcomeView == null)
+            {
+                _welcomeView = new WebView2();
+                _welcomeView.Dock = DockStyle.Fill;
+                _welcomeView.DefaultBackgroundColor = _cfg.IsDark ? Color.FromArgb(28, 29, 32) : Color.FromArgb(248, 250, 252);
+                _contentHost.Controls.Add(_welcomeView);
+                await _welcomeView.EnsureCoreWebView2Async(_env);
+                if (_closing || _welcomeView.IsDisposed) return;
+                _welcomeReady = true;
+                _welcomeView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+                _welcomeView.CoreWebView2.Settings.AreDevToolsEnabled = false;
+                _welcomeView.CoreWebView2.Settings.IsStatusBarEnabled = false;
+                _welcomeView.CoreWebView2.WebMessageReceived += delegate (object s, CoreWebView2WebMessageReceivedEventArgs args)
+                {
+                    OnWelcomeWebMessage(args.TryGetWebMessageAsString());
+                };
+            }
+
+            _welcomeView.Visible = true;
+            _welcomeView.BringToFront();
+            _welcomeView.CoreWebView2.NavigateToString(AuthService.RenderWelcomeHtml(_cfg, statusMsg));
+        }
+
+        private void OnWelcomeWebMessage(string rawJson)
+        {
+            if (string.IsNullOrEmpty(rawJson) || !_welcomeReady || _welcomeView == null || _welcomeView.IsDisposed)
+                return;
+            try
+            {
+                System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+                Dictionary<string, object> msg = js.DeserializeObject(rawJson) as Dictionary<string, object>;
+                if (msg == null) return;
+                object oAct;
+                string act = msg.TryGetValue("action", out oAct) ? Convert.ToString(oAct) : "";
+
+                if (act == "google_window")
+                {
+                    // Выходим из синхронного WebMessageReceived, иначе ShowDialog() блокирует
+                    // инициализацию второго WebView2 с тем же CoreWebView2Environment!
+                    BeginInvoke((Action)(delegate { OpenGoogleSignInWindow(false); }));
+                    return;
+                }
+                if (act == "google_add_new")
+                {
+                    BeginInvoke((Action)(delegate { OpenGoogleSignInWindow(true); }));
+                    return;
+                }
+                if (act == "use_saved")
+                {
+                    object oKey;
+                    string key = msg.TryGetValue("key", out oKey) ? Convert.ToString(oKey) : "";
+                    List<UserProfile> list = AuthService.LoadSavedProfiles();
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        if (string.Equals(list[i].Email, key, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(list[i].Name, key, StringComparison.OrdinalIgnoreCase))
+                        {
+                            AuthService.SaveProfile(list[i]);
+                            CompleteSignIn(list[i]);
+                            return;
+                        }
+                    }
+                    return;
+                }
+                if (act == "remove_saved")
+                {
+                    object oKey;
+                    string key = msg.TryGetValue("key", out oKey) ? Convert.ToString(oKey) : "";
+                    AuthService.RemoveSavedProfile(key);
+                    _welcomeView.CoreWebView2.NavigateToString(AuthService.RenderWelcomeHtml(_cfg, ""));
+                    return;
+                }
+
+                if (act == "skip_login")
+                {
+                    UserProfile guest = new UserProfile
+                    {
+                        Name = "Гость",
+                        Email = "",
+                        Provider = "guest"
+                    };
+                    CompleteSignIn(guest);
+                }
+            }
+            catch { }
+        }
+
+        private void OpenGoogleSignInWindow(bool addNew)
+        {
+            using (GoogleSignInWindow dlg = new GoogleSignInWindow(_env, _cfg, addNew))
+            {
+                DialogResult res = dlg.ShowDialog(this);
+                if (res == DialogResult.OK && dlg.ResultProfile != null)
+                {
+                    AuthService.SaveProfile(dlg.ResultProfile);
+                    CompleteSignIn(dlg.ResultProfile);
+                }
+            }
+        }
+
+        private void CompleteSignIn(UserProfile prof)
+        {
+            _profile = prof;
+            _showingWelcome = false;
+            if (_welcomeView != null && !_welcomeView.IsDisposed)
+                _welcomeView.Visible = false;
+            _tabStrip.Visible = true;
+            _searchRow.Visible = true;
+            _pinnedBar.Visible = true;
+            _loadBarBg.Visible = true;
+            _aiRail.Visible = true;
+            UpdateAvatarUI();
+            if (!string.IsNullOrEmpty(_profile.Username))
+            {
+                string uCopy = _profile.Username;
+                string nCopy = _profile.Name;
+                Task.Factory.StartNew(delegate { ChatBackend.RegisterOrTouchUser(uCopy, nCopy); });
+            }
+            ShowHome();
+        }
+
+        private void EnsureLeftDockOrder()
+        {
+            if (_contentHost == null || _aiSplitter == null || _aiPanel == null || _vpnPanel == null || _aiRail == null)
+                return;
+            Controls.SetChildIndex(_contentHost, 0);
+            Controls.SetChildIndex(_aiSplitter, 1);
+            Controls.SetChildIndex(_aiPanel, 2);
+            Controls.SetChildIndex(_vpnPanel, 3);
+            Controls.SetChildIndex(_aiRail, 4);
+            PerformLayout();
+        }
+
+        private void CloseAiPanel()
+        {
+            _aiPanel.HidePanel();
+            _vpnPanel.HidePanel();
+            _aiSplitter.Visible = false;
+            _aiRail.SetActiveProvider("");
+            UpdateVpnBtnTheme();
+        }
+
+        private void UpdateVpnPopoverState()
+        {
+            if (_vpnPopover == null) return;
+            _vpnPopover.ApplyTheme();
+        }
+
+        private void UpdateVpnBtnTheme()
+        {
+            if (_vpnBtn == null) return;
+            _vpnBtn.BackColor = _cfg.IsDark ? Color.FromArgb(53, 54, 58) : Color.White;
+            _vpnBtn.Invalidate();
+            UpdateVpnPopoverState();
+        }
+
+        private void PaintVpnIcon(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            bool dark = _cfg.IsDark;
+            bool on = ProxyStore.Enabled;
+            Color green = Color.FromArgb(16, 185, 129);
+            Color bgCircle = on
+                ? green
+                : (_vpnHover
+                    ? (dark ? Color.FromArgb(72, 75, 80) : Color.FromArgb(232, 234, 237))
+                    : (dark ? Color.FromArgb(41, 42, 45) : Color.FromArgb(241, 243, 244)));
+            Color borderCol = on
+                ? green
+                : (_vpnHover
+                    ? _cfg.AccentColor
+                    : (dark ? Color.FromArgb(80, 84, 90) : Color.FromArgb(210, 213, 218)));
+            Color fgShield = on
+                ? Color.White
+                : (dark ? Color.FromArgb(226, 230, 235) : Color.FromArgb(65, 70, 76));
+
+            using (SolidBrush br = new SolidBrush(bgCircle))
+                g.FillEllipse(br, 1, 1, 31, 31);
+            using (Pen bp = new Pen(borderCol, 1.2f))
+                g.DrawEllipse(bp, 1, 1, 31, 31);
+
+            // Векторный щит (VPN) по центру круга
+            using (GraphicsPath sh = new GraphicsPath())
+            {
+                sh.AddLine(16.5f, 8.5f, 23.5f, 11.4f);
+                sh.AddLine(23.5f, 11.4f, 23.5f, 16.2f);
+                sh.AddBezier(23.5f, 16.2f, 23.5f, 20.6f, 20.4f, 23.5f, 16.5f, 25.0f);
+                sh.AddBezier(16.5f, 25.0f, 12.6f, 23.5f, 9.5f, 20.6f, 9.5f, 16.2f);
+                sh.AddLine(9.5f, 16.2f, 9.5f, 11.4f);
+                sh.CloseFigure();
+
+                using (Pen sp = new Pen(fgShield, 1.7f))
+                {
+                    sp.LineJoin = LineJoin.Round;
+                    g.DrawPath(sp, sh);
+                }
+            }
+            if (on)
+            {
+                using (Pen ck = new Pen(Color.White, 1.7f))
+                {
+                    ck.StartCap = LineCap.Round;
+                    ck.EndCap = LineCap.Round;
+                    ck.LineJoin = LineJoin.Round;
+                    g.DrawLines(ck, new PointF[]
+                    {
+                        new PointF(13.5f, 16.8f),
+                        new PointF(15.6f, 19.0f),
+                        new PointF(19.8f, 14.5f)
+                    });
+                }
+            }
+        }
+
+        private void ChooseCustomAvatar()
+        {
+            if (_profile == null) return;
+            using (OpenFileDialog dlg = new OpenFileDialog())
+            {
+                dlg.Title = "Выберите фото профиля";
+                dlg.Filter = "Изображения|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif";
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    AuthService.SaveCustomAvatar(dlg.FileName, _profile);
+                    UpdateAvatarUI();
+                }
+            }
+        }
+
+        private static string FormatUnreadWord(int n)
+        {
+            int mod100 = n % 100;
+            int mod10 = n % 10;
+            if (mod100 >= 11 && mod100 <= 14) return "новых сообщ.";
+            if (mod10 == 1) return "новое сообщ.";
+            return "новых сообщ.";
+        }
+
+        private void UpdateTrayTooltip(int count)
+        {
+            if (count < 0) count = 0;
+            _chatUnreadCount = count;
+            if (_trayIcon == null) return;
+            string tip = count > 0
+                ? (AppName + " — " + (count > 99 ? "99+" : count.ToString()) + " " + FormatUnreadWord(count))
+                : AppName;
+            if (tip.Length > 63) tip = tip.Substring(0, 63);
+            try { _trayIcon.Text = tip; } catch { }
+        }
+
+        private void ResetChatNotifyState()
+        {
+            _lastNotifiedMsgId = 0;
+            _chatPollSeeded = false;
+            _lastNotifyPeer = "";
+            UpdateTrayTooltip(0);
+        }
+
+        private void OpenChatFromNotification()
+        {
+            if (WindowState == FormWindowState.Minimized)
+                WindowState = FormWindowState.Normal;
+            Show();
+            Activate();
+            if (_profile == null) return;
+            ShowHome();
+            string peer = _lastNotifyPeer;
+            if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+            {
+                BeginInvoke((Action)(delegate
+                {
+                    try
+                    {
+                        string peerJs = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(peer ?? "");
+                        _homeView.CoreWebView2.ExecuteScriptAsync("if(window.openChatFromNotify)window.openChatFromNotify(" + peerJs + ");");
+                    }
+                    catch { }
+                }));
+            }
+        }
+
+        private void PollIncomingMessagesBackground()
+        {
+            if (_closing || IsDisposed || _chatPollBusy || _profile == null || _showingWelcome)
+                return;
+            string myUser = _profile.Username ?? "";
+            if (!AuthService.IsValidUsername(myUser))
+                return;
+            _chatPollBusy = true;
+            Task.Factory.StartNew(delegate
+            {
+                try
+                {
+                    bool ok;
+                    List<OnlineMessage> msgs = ChatBackend.FetchAllForUser(myUser, out ok);
+                    if (!ok || _closing || IsDisposed) return;
+
+                    OnlineMessage newestIncoming = null;
+                    long maxInId = 0;
+                    for (int i = 0; i < msgs.Count; i++)
+                    {
+                        OnlineMessage m = msgs[i];
+                        if (!string.Equals(m.FromUser, myUser, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (m.Id > maxInId)
+                            {
+                                maxInId = m.Id;
+                                newestIncoming = m;
+                            }
+                        }
+                    }
+
+                    if (!_chatPollSeeded)
+                    {
+                        _lastNotifiedMsgId = maxInId;
+                        _chatPollSeeded = true;
+                        return;
+                    }
+
+                    if (newestIncoming != null && maxInId > _lastNotifiedMsgId)
+                    {
+                        long prevLastId = _lastNotifiedMsgId;
+                        int newDelta = 0;
+                        for (int i = 0; i < msgs.Count; i++)
+                        {
+                            OnlineMessage m = msgs[i];
+                            if (!string.Equals(m.FromUser, myUser, StringComparison.OrdinalIgnoreCase) && m.Id > prevLastId)
+                                newDelta++;
+                        }
+                        if (newDelta < 1) newDelta = 1;
+                        _lastNotifiedMsgId = maxInId;
+                        string fromUser = newestIncoming.FromUser;
+                        string bodyText = newestIncoming.Body ?? "";
+                        OnlineUser senderInfo = ChatBackend.GetUser(fromUser);
+                        string senderLabel = (senderInfo != null && !string.IsNullOrEmpty(senderInfo.DisplayName) && !string.Equals(senderInfo.DisplayName, fromUser, StringComparison.OrdinalIgnoreCase))
+                            ? (senderInfo.DisplayName + " (@" + fromUser + ")")
+                            : ("@" + fromUser);
+                        string preview = bodyText.Length > 120 ? (bodyText.Substring(0, 117) + "…") : bodyText;
+
+                        BeginInvoke((Action)(delegate
+                        {
+                            if (_closing || IsDisposed) return;
+                            _lastNotifyPeer = fromUser;
+                            if (!_showingHome)
+                                UpdateTrayTooltip(_chatUnreadCount + newDelta);
+                            if (_chatSoundEnabled)
+                                ChatBackend.PlayNotificationChime();
+                            try
+                            {
+                                _trayIcon.ShowBalloonTip(5000, "Сообщение от " + senderLabel, preview, ToolTipIcon.Info);
+                            }
+                            catch { }
+                        }));
+                    }
+                }
+                catch { }
+                finally
+                {
+                    _chatPollBusy = false;
+                }
+            });
+        }
+
+        private void SwitchToAccount(UserProfile next)
+        {
+            if (next == null) return;
+            _profile = next;
+            ResetChatNotifyState();
+            AuthService.SaveProfile(next);
+            UpdateAvatarUI();
+            if (!string.IsNullOrEmpty(next.Username))
+            {
+                string uCopy = next.Username;
+                string nCopy = next.Name;
+                Task.Factory.StartNew(delegate { ChatBackend.RegisterOrTouchUser(uCopy, nCopy); });
+            }
+            if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+                RefreshHomeContent();
+        }
+
+        private void ShowProfileMenu(object sender, EventArgs e)
+        {
+            if (_profile == null) return;
+            List<UserProfile> saved = AuthService.LoadSavedProfiles();
+            List<UserProfile> others = new List<UserProfile>();
+            string curEmail = _profile.Email ?? "";
+            string curName = _profile.Name ?? "";
+            for (int i = 0; i < saved.Count; i++)
+            {
+                UserProfile sp = saved[i];
+                bool isCurrent = (!string.IsNullOrEmpty(curEmail) && string.Equals(sp.Email, curEmail, StringComparison.OrdinalIgnoreCase))
+                    || (string.IsNullOrEmpty(curEmail) && string.Equals(sp.Name, curName, StringComparison.OrdinalIgnoreCase));
+                if (!isCurrent) others.Add(sp);
+            }
+            if (_vpnPopover != null && _vpnPopover.IsOpen)
+                _vpnPopover.HideSmooth();
+            _profilePopover.ToggleFromAnchor(_avatarBtn, this, _profile, others, _cfg.IsDark, _cfg.AccentColor);
+        }
+
+        private void OpenAccountSettingsDialog()
+        {
+            if (_profile == null) return;
+            using (AccountSettingsDialog dlg = new AccountSettingsDialog(
+                _profile,
+                _chatSoundEnabled,
+                _cfg.IsDark,
+                _cfg.AccentColor,
+                delegate { ChooseCustomAvatar(); },
+                delegate { ChatBackend.PlayNotificationChime(); }))
+            {
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    bool changedProfile = false;
+                    bool changedUsername = false;
+
+                    string newName = (dlg.ResultName ?? "").Trim();
+                    if (newName.Length > 0 && newName != (_profile.Name ?? ""))
+                    {
+                        _profile.Name = newName;
+                        changedProfile = true;
+                    }
+
+                    string cleanUser = AuthService.NormalizeUsername(dlg.ResultUsername ?? "");
+                    string curUser = _profile.Username ?? "";
+                    if (!string.IsNullOrEmpty(cleanUser)
+                        && !string.Equals(cleanUser, curUser, StringComparison.OrdinalIgnoreCase)
+                        && AuthService.IsValidUsername(cleanUser)
+                        && AuthService.GetUsernameNextChangeMs(_profile) <= 0)
+                    {
+                        _profile.Username = cleanUser;
+                        _profile.UsernameChangedAtMs = AuthService.NowUnixMs();
+                        changedProfile = true;
+                        changedUsername = true;
+                    }
+
+                    _chatSoundEnabled = dlg.ResultSoundEnabled;
+
+                    if (changedProfile)
+                    {
+                        AuthService.SaveProfile(_profile);
+                        if (changedUsername)
+                        {
+                            ResetChatNotifyState();
+                            string uCopy = _profile.Username;
+                            string nCopy = _profile.Name;
+                            Task.Factory.StartNew(delegate { ChatBackend.RegisterOrTouchUser(uCopy, nCopy); });
+                        }
+                        else
+                        {
+                            string uCopy = _profile.Username;
+                            string nCopy = _profile.Name;
+                            if (!string.IsNullOrEmpty(uCopy))
+                                Task.Factory.StartNew(delegate { ChatBackend.RegisterOrTouchUser(uCopy, nCopy); });
+                        }
+                        UpdateAvatarUI();
+                        if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+                        {
+                            try
+                            {
+                                List<SuggestItem> recent = HistoryStore.Match("", 40);
+                                _homeView.CoreWebView2.NavigateToString(SearchEngine.RenderHomeHtml(_cfg, _pinnedItems, recent, _profile));
+                            }
+                            catch { }
+                        }
+                    }
+
+                    if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+                    {
+                        try
+                        {
+                            System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+                            Dictionary<string, object> snd = new Dictionary<string, object>();
+                            snd["type"] = "sound_state";
+                            snd["enabled"] = _chatSoundEnabled;
+                            _homeView.CoreWebView2.PostWebMessageAsJson(js.Serialize(snd));
+                        }
+                        catch { }
+                    }
+                }
+                else
+                {
+                    UpdateAvatarUI();
+                }
+            }
+        }
+
+        private void UpdateAvatarUI()
+        {
+            if (_profile == null) return;
+            Image old = _avatarBtn.Image;
+            _avatarBtn.Image = AuthService.LoadAvatarBitmap(_profile, 34, _cfg.AccentColor);
+            if (old != null) old.Dispose();
+            string header = string.IsNullOrEmpty(_profile.Username)
+                ? (string.IsNullOrEmpty(_profile.Email) ? _profile.Name : (_profile.Name + " (" + _profile.Email + ")"))
+                : (_profile.Name + " (@" + _profile.Username + ")");
+            string emailText = !string.IsNullOrEmpty(_profile.Email)
+                ? _profile.Email
+                : (!string.IsNullOrEmpty(_profile.Username) ? ("@" + _profile.Username) : _profile.Name);
+            _avatarEmailLbl.Text = emailText;
+            ToolTip tt = new ToolTip();
+            tt.SetToolTip(_avatarBtn, header);
+            tt.SetToolTip(_avatarEmailLbl, emailText);
+            LayoutSearchRow();
+        }
+
+        private async void SignOutUser()
+        {
+            AuthService.SignOut();
+            _profile = null;
+            ResetChatNotifyState();
+            for (int i = _tabs.Count - 1; i >= 0; i--)
+            {
+                _contentHost.Controls.Remove(_tabs[i].View);
+                _tabs[i].View.Dispose();
+                _tabs.RemoveAt(i);
+                _tabStrip.RemoveTab(i);
+            }
+            await ShowWelcomeAsync("");
+        }
+
+        private async Task EnsureHomeViewAsync()
+        {
+            if (_homeView != null || _env == null) return;
+            _homeView = new WebView2();
+            _homeView.Dock = DockStyle.Fill;
+            _homeView.DefaultBackgroundColor = _cfg.IsDark ? Color.FromArgb(28, 29, 32) : Color.FromArgb(248, 250, 252);
+            _homeView.Visible = false;
+            _homeView.KeyDown += delegate (object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.F11)
+                {
+                    e.Handled = true;
+                    ToggleFullscreen();
+                }
+            };
+            _contentHost.Controls.Add(_homeView);
+
+            await _homeView.EnsureCoreWebView2Async(_env);
+            if (_closing || _homeView.IsDisposed) return;
+
+            _homeReady = true;
+            CoreWebView2 core = _homeView.CoreWebView2;
+            core.Profile.PreferredColorScheme = _cfg.IsDark
+                ? CoreWebView2PreferredColorScheme.Dark
+                : CoreWebView2PreferredColorScheme.Light;
+            core.Settings.AreDefaultContextMenusEnabled = true;
+            core.Settings.AreDevToolsEnabled = false;
+            core.Settings.IsStatusBarEnabled = false;
+
+            core.WebMessageReceived += delegate (object s, CoreWebView2WebMessageReceivedEventArgs args)
+            {
+                OnHomeWebMessage(args.TryGetWebMessageAsString());
+            };
+
+            // Любой переход или поиск со страницы Главная открывается в отдельной вкладке!
+            core.NavigationStarting += delegate (object s, CoreWebView2NavigationStartingEventArgs args)
+            {
+                string target = args.Uri ?? "";
+                if (target.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
+                    target.StartsWith("about:", StringComparison.OrdinalIgnoreCase))
+                    return;
+                args.Cancel = true;
+                if (string.Equals(target.TrimEnd('/'), HomeUrl, StringComparison.OrdinalIgnoreCase))
+                    return;
+                BeginInvoke((Action)(delegate { AddTab(target, true); }));
+            };
+
+            core.NewWindowRequested += delegate (object s, CoreWebView2NewWindowRequestedEventArgs args)
+            {
+                args.Handled = true;
+                string target = args.Uri;
+                if (!string.IsNullOrEmpty(target))
+                    BeginInvoke((Action)(delegate { AddTab(target, true); }));
+            };
+        }
+
+        private static string GetMediaSiteLabel(string url)
+        {
+            string dom = FaviconResolver.GetDomain(url ?? "").ToLowerInvariant();
+            if (dom.Contains("music.yandex")) return "Яндекс Музыка";
+            if (dom.Contains("youtube")) return "YouTube";
+            if (dom.Contains("vk.com") || dom.Contains("vk.ru") || dom.Contains("vkvideo")) return "VK Музыка";
+            if (dom.Contains("spotify")) return "Spotify";
+            if (dom.Contains("soundcloud")) return "SoundCloud";
+            if (dom.Contains("twitch")) return "Twitch";
+            if (dom.Contains("rutube")) return "RuTube";
+            return string.IsNullOrEmpty(dom) ? "Браузер" : dom;
+        }
+
+        private void PushMediaInactive()
+        {
+            if (!_homeReady || _homeView == null || _homeView.IsDisposed) return;
+            try
+            {
+                _homeView.CoreWebView2.PostWebMessageAsJson("{\"type\":\"media_state\",\"active\":false}");
+            }
+            catch { }
+        }
+
+        private async void PollActiveMediaTabAsync()
+        {
+            if (_closing || IsDisposed || _mediaPollBusy || !_homeReady || _homeView == null || _homeView.IsDisposed)
+                return;
+
+            // Ищем активную вкладку со звуком (Яндекс Музыка, YouTube, VK и т.д.)
+            if (_mediaTab != null && (!_tabs.Contains(_mediaTab) || !_mediaTab.Ready || _mediaTab.View.IsDisposed))
+                _mediaTab = null;
+
+            bool curPlaying = false;
+            if (_mediaTab != null)
+            {
+                try { curPlaying = _mediaTab.View.CoreWebView2.IsDocumentPlayingAudio; } catch { curPlaying = false; }
+            }
+            if (!curPlaying)
+            {
+                for (int i = 0; i < _tabs.Count; i++)
+                {
+                    BrowserTab t = _tabs[i];
+                    if (t.Ready && !t.View.IsDisposed)
+                    {
+                        try
+                        {
+                            if (t.View.CoreWebView2.IsDocumentPlayingAudio)
+                            {
+                                _mediaTab = t;
+                                _mediaDismissed = false;
+                                curPlaying = true;
+                                break;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            if (_mediaTab == null || _mediaDismissed || !_homeView.Visible)
+            {
+                if (_mediaTab == null || _mediaDismissed)
+                    PushMediaInactive();
+                return;
+            }
+
+            BrowserTab target = _mediaTab;
+            _mediaPollBusy = true;
+            try
+            {
+                string probe = "(function(){try{"
+                    + "var ms=navigator.mediaSession&&navigator.mediaSession.metadata;"
+                    + "var t=ms&&ms.title?ms.title:'';"
+                    + "var ar=ms&&ms.artist?ms.artist:'';"
+                    + "var img='';if(ms&&ms.artwork&&ms.artwork.length){img=ms.artwork[ms.artwork.length-1].src||'';}"
+                    + "var els=document.querySelectorAll('audio,video');var best=null;"
+                    + "for(var i=0;i<els.length;i++){var e=els[i];if(!e.paused&&e.readyState>0){best=e;break;}if(!best||(isFinite(e.duration)&&e.duration>(best.duration||0)))best=e;}"
+                    + "var cur=best?(best.currentTime||0):0;var dur=(best&&isFinite(best.duration))?best.duration:0;var vol=best?(typeof best.volume==='number'?best.volume:1):1;var paused=best?!!best.paused:true;"
+                    + "if(!t){t=(document.title||'').replace(/\\s*[—–\\-|]\\s*(Яндекс Музыка|Yandex Music|YouTube|Spotify|VK.*|SoundCloud)$/i,'').trim();}"
+                    + "return {title:t,artist:ar,artwork:img,cur:cur,dur:dur,vol:vol,paused:paused,hasEl:!!best};"
+                    + "}catch(_){return null;}})()";
+                string raw = await target.View.CoreWebView2.ExecuteScriptAsync(probe);
+                if (_closing || IsDisposed || _mediaTab != target || !_homeReady || _homeView == null || _homeView.IsDisposed)
+                    return;
+                if (string.IsNullOrEmpty(raw) || raw == "null")
+                {
+                    if (!curPlaying) { _mediaTab = null; PushMediaInactive(); }
+                    return;
+                }
+                System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+                Dictionary<string, object> info = js.DeserializeObject(raw) as Dictionary<string, object>;
+                if (info == null) return;
+
+                bool hasEl = false;
+                object oHas;
+                if (info.TryGetValue("hasEl", out oHas) && oHas is bool) hasEl = (bool)oHas;
+                bool paused = true;
+                object oPaused;
+                if (info.TryGetValue("paused", out oPaused) && oPaused is bool) paused = (bool)oPaused;
+                bool playingNow = curPlaying || (hasEl && !paused);
+
+                bool isMuted = false;
+                try { isMuted = target.View.CoreWebView2.IsMuted; } catch { }
+                object oTitle, oArtist, oArt, oCur, oDur, oVol;
+                string title = info.TryGetValue("title", out oTitle) ? (Convert.ToString(oTitle) ?? "") : "";
+                string artist = info.TryGetValue("artist", out oArtist) ? (Convert.ToString(oArtist) ?? "") : "";
+                string artwork = info.TryGetValue("artwork", out oArt) ? (Convert.ToString(oArt) ?? "") : "";
+                double cur = 0, dur = 0, vol = 1;
+                if (info.TryGetValue("cur", out oCur) && oCur != null) try { cur = Convert.ToDouble(oCur); } catch { }
+                if (info.TryGetValue("dur", out oDur) && oDur != null) try { dur = Convert.ToDouble(oDur); } catch { }
+                if (info.TryGetValue("vol", out oVol) && oVol != null) try { vol = Convert.ToDouble(oVol); } catch { }
+
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["type"] = "media_state";
+                payload["active"] = true;
+                payload["playing"] = playingNow;
+                payload["muted"] = isMuted;
+                payload["title"] = string.IsNullOrEmpty(title) ? target.Title : title;
+                payload["artist"] = artist;
+                payload["artwork"] = artwork;
+                payload["site"] = GetMediaSiteLabel(target.LogicalUrl);
+                payload["cur"] = cur;
+                payload["dur"] = dur;
+                payload["vol"] = vol;
+                _homeView.CoreWebView2.PostWebMessageAsJson(js.Serialize(payload));
+            }
+            catch { }
+            finally
+            {
+                _mediaPollBusy = false;
+            }
+        }
+
+        private async void HandleMediaCommandAsync(string cmd, double val)
+        {
+            if (cmd == "dismiss")
+            {
+                _mediaDismissed = true;
+                PushMediaInactive();
+                return;
+            }
+            if (_mediaTab == null || !_tabs.Contains(_mediaTab) || !_mediaTab.Ready || _mediaTab.View.IsDisposed)
+                return;
+            BrowserTab target = _mediaTab;
+            if (cmd == "open_tab")
+            {
+                int ti = _tabs.IndexOf(target);
+                if (ti >= 0) SelectTab(ti);
+                return;
+            }
+            if (cmd == "mute")
+            {
+                try { target.View.CoreWebView2.IsMuted = !target.View.CoreWebView2.IsMuted; } catch { }
+                PollActiveMediaTabAsync();
+                return;
+            }
+
+            string js = "";
+            if (cmd == "play_pause")
+            {
+                js = "(function(){var sels=['[data-test-id=\"PAUSE_BUTTON\"]','[data-test-id=\"PLAY_BUTTON\"]','.player-controls__btn_play','.ytp-play-button','.audio_page_player_play','button[aria-label*=\"Пауза\"]','button[aria-label*=\"Воспроизвести\"]','button[aria-label*=\"Pause\"]','button[aria-label*=\"Play\"]'];"
+                   + "for(var i=0;i<sels.length;i++){var b=document.querySelector(sels[i]);if(b&&b.offsetParent!==null){b.click();return;}}"
+                   + "var els=document.querySelectorAll('audio,video');for(var j=0;j<els.length;j++){var e=els[j];if(!e.paused){e.pause();return;}}if(els.length){var p=els[0].play();if(p&&p.catch)p.catch(function(){});}})();";
+            }
+            else if (cmd == "prev")
+            {
+                js = "(function(){var sels=['[data-test-id=\"PREVIOUS_TRACK_BUTTON\"]','.player-controls__btn_prev','.ytp-prev-button','.audio_page_player_prev','button[aria-label*=\"Предыдущ\"]','button[aria-label*=\"Previous\"]'];"
+                   + "for(var i=0;i<sels.length;i++){var b=document.querySelector(sels[i]);if(b&&b.offsetParent!==null){b.click();return;}}"
+                   + "var el=document.querySelector('audio,video');if(el)el.currentTime=0;})();";
+            }
+            else if (cmd == "next")
+            {
+                js = "(function(){var sels=['[data-test-id=\"NEXT_TRACK_BUTTON\"]','.player-controls__btn_next','.ytp-next-button','.audio_page_player_next','button[aria-label*=\"Следующ\"]','button[aria-label*=\"Next\"]'];"
+                   + "for(var i=0;i<sels.length;i++){var b=document.querySelector(sels[i]);if(b&&b.offsetParent!==null){b.click();return;}}})();";
+            }
+            else if (cmd == "seek")
+            {
+                string fStr = Math.Max(0.0, Math.Min(1.0, val)).ToString("0.####", System.Globalization.CultureInfo.InvariantCulture);
+                js = "(function(){var els=document.querySelectorAll('audio,video');for(var i=0;i<els.length;i++){var e=els[i];if(isFinite(e.duration)&&e.duration>0){e.currentTime=e.duration*" + fStr + ";return;}}})();";
+            }
+            else if (cmd == "volume")
+            {
+                string vStr = Math.Max(0.0, Math.Min(1.0, val)).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+                js = "(function(){var els=document.querySelectorAll('audio,video');for(var i=0;i<els.length;i++){els[i].volume=" + vStr + ";}})();";
+            }
+
+            if (js.Length > 0)
+            {
+                try { await target.View.CoreWebView2.ExecuteScriptAsync(js); } catch { }
+                PollActiveMediaTabAsync();
+            }
+        }
+
+        private void ShowHome()
+        {
+            _userEditingAddress = false;
+            DismissSuggestions();
+            _showingHome = true;
+            _tabStrip.SetHomeActive(true);
+            _tabStrip.SetSelectedIndex(-1);
+
+            for (int i = 0; i < _tabs.Count; i++)
+                _tabs[i].View.Visible = false;
+
+            if (_homeView != null && !_homeView.IsDisposed)
+            {
+                _homeView.Visible = true;
+                _homeView.BringToFront();
+            }
+
+            RefreshHomeContent();
+            Text = "Главная — " + AppName;
+            _loadBarFill.Width = 0;
+            LayoutSearchRow();
+            _suppressSuggest = true;
+            _addressBar.Text = "";
+            _suppressSuggest = false;
+            _backBtn.Enabled = false;
+            _fwdBtn.Enabled = false;
+        }
+
+        private bool UseCompactTopBar()
+        {
+            return true;
+        }
+
+        private void LayoutSearchRow()
+        {
+            if (_searchRow == null || _addrWrap == null || _addressBar == null || _avatarBtn == null)
+                return;
+
+            // Единая верхняя панель на абсолютно всех вкладках:
+            // [← → ↻] [Адресная строка]       [аватар][VPN]       [⋮]
+            int barW = _searchRow.ClientSize.Width;
+            int barH = Math.Max(36, _searchRow.ClientSize.Height - 1);
+
+            _backBtn.Location = new Point(10, (barH - _backBtn.Height) / 2);
+            _fwdBtn.Location = new Point(44, (barH - _fwdBtn.Height) / 2);
+            _reloadBtn.Location = new Point(78, (barH - _reloadBtn.Height) / 2);
+            _menuBtn.Location = new Point(barW - 42, (barH - _menuBtn.Height) / 2);
+
+            _avatarBtn.Visible = (_profile != null);
+            int avX = (barW - _avatarBtn.Width) / 2;
+            int avY = (_profile != null && !string.IsNullOrEmpty(_avatarEmailLbl.Text)) ? 6 : ((barH - _avatarBtn.Height) / 2);
+            _avatarBtn.Location = new Point(avX, avY);
+
+            bool showEmail = (_profile != null && !string.IsNullOrEmpty(_avatarEmailLbl.Text));
+            _avatarEmailLbl.Visible = showEmail;
+            if (showEmail)
+            {
+                int desiredW = TextRenderer.MeasureText(_avatarEmailLbl.Text, _avatarEmailLbl.Font).Width + 12;
+                int maxW = Math.Max(80, Math.Min(280, barW - 260));
+                int lblW = Math.Max(80, Math.Min(maxW, desiredW));
+                int lblX = (barW - lblW) / 2;
+                _avatarEmailLbl.Size = new Size(lblW, 18);
+                _avatarEmailLbl.Location = new Point(lblX, _avatarBtn.Bottom + 1);
+            }
+
+            int vpnX = _avatarBtn.Visible ? (_avatarBtn.Right + 10) : ((barW - _vpnBtn.Width) / 2);
+            _vpnBtn.Visible = true;
+            _vpnBtn.Location = new Point(vpnX, _avatarBtn.Top);
+
+            int centerLimit = _avatarBtn.Visible
+                ? (showEmail ? Math.Min(_avatarBtn.Left, _avatarEmailLbl.Left) : _avatarBtn.Left)
+                : _vpnBtn.Left;
+            int maxLeft = Math.Max(0, centerLimit - 116 - 20);
+            int compactW = Math.Min(320, maxLeft);
+            _addrWrap.Visible = (compactW >= 110);
+            if (_addrWrap.Visible)
+            {
+                int h = 32;
+                _addrWrap.Location = new Point(116, (barH - h) / 2);
+                _addrWrap.Size = new Size(compactW, h);
+                _addressBar.Location = new Point(16, (h - _addressBar.Height) / 2);
+                _addressBar.Width = Math.Max(40, compactW - 32);
+                _addrWrap.Invalidate();
+            }
+        }
+
+        private void RefreshHomeContent()
+        {
+            if (!_homeReady || _homeView == null || _homeView.IsDisposed)
+                return;
+            List<SuggestItem> recent = HistoryStore.Match("", 40);
+            _homeView.CoreWebView2.NavigateToString(SearchEngine.RenderHomeHtml(_cfg, _pinnedItems, recent, _profile));
+        }
+
+        private void OnHomeWebMessage(string rawJson)
+        {
+            if (string.IsNullOrEmpty(rawJson) || !_homeReady || _homeView == null || _homeView.IsDisposed)
+                return;
+            try
+            {
+                System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+                Dictionary<string, object> msg = js.DeserializeObject(rawJson) as Dictionary<string, object>;
+                if (msg == null) return;
+                object oAct;
+                string act = msg.TryGetValue("action", out oAct) ? Convert.ToString(oAct) : "";
+                if (act == "toggle_fullscreen")
+                {
+                    ToggleFullscreen();
+                    return;
+                }
+                if (act == "toggle_fullscreen")
+                {
+                    ToggleFullscreen();
+                    return;
+                }
+                if (act == "media_ready")
+                {
+                    PollActiveMediaTabAsync();
+                    return;
+                }
+                if (act == "media_cmd")
+                {
+                    object oCmd, oVal;
+                    string cmd = msg.TryGetValue("cmd", out oCmd) ? Convert.ToString(oCmd) : "";
+                    double val = 0;
+                    if (msg.TryGetValue("val", out oVal) && oVal != null)
+                        try { val = Convert.ToDouble(oVal, System.Globalization.CultureInfo.InvariantCulture); } catch { }
+                    HandleMediaCommandAsync(cmd, val);
+                    return;
+                }
+                if (act == "toggle_sound")
+                {
+                    _chatSoundEnabled = !_chatSoundEnabled;
+                    Dictionary<string, object> sres = new Dictionary<string, object>();
+                    sres["type"] = "sound_state";
+                    sres["enabled"] = _chatSoundEnabled;
+                    _homeView.CoreWebView2.PostWebMessageAsJson(js.Serialize(sres));
+                    return;
+                }
+                if (act == "unread_count")
+                {
+                    object oCnt;
+                    int cnt = 0;
+                    if (msg.TryGetValue("count", out oCnt))
+                    {
+                        try { cnt = Convert.ToInt32(oCnt); } catch { cnt = 0; }
+                    }
+                    UpdateTrayTooltip(cnt);
+                    return;
+                }
+                if (act == "save_username")
+                {
+                    object oU;
+                    string rawU = msg.TryGetValue("username", out oU) ? Convert.ToString(oU) : "";
+                    string clean = AuthService.NormalizeUsername(rawU);
+                    string curUser = _profile != null ? (_profile.Username ?? "") : "";
+                    Dictionary<string, object> res = new Dictionary<string, object>();
+                    res["type"] = "username_saved";
+                    if (!AuthService.IsValidUsername(clean))
+                    {
+                        res["error"] = "Латиница, цифры, точка или _ (3–24 симв.)";
+                        res["username"] = curUser;
+                        res["nextChangeMs"] = AuthService.GetUsernameNextChangeMs(_profile);
+                    }
+                    else if (_profile != null && string.Equals(curUser, clean, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Тот же юзернейм — кулдаун не запускаем
+                        res["error"] = "";
+                        res["username"] = curUser;
+                        res["nextChangeMs"] = AuthService.GetUsernameNextChangeMs(_profile);
+                    }
+                    else
+                    {
+                        long nextMs = AuthService.GetUsernameNextChangeMs(_profile);
+                        if (nextMs > 0)
+                        {
+                            res["error"] = "Менять юзернейм можно раз в 7 дней. Осталось: "
+                                + AuthService.FormatCooldownRemaining(nextMs)
+                                + " (до " + AuthService.FormatNextChangeDateLocal(nextMs) + ").";
+                            res["username"] = curUser;
+                            res["nextChangeMs"] = nextMs;
+                        }
+                        else
+                        {
+                            if (_profile == null)
+                                _profile = new UserProfile { Name = clean, Username = clean, UsernameChangedAtMs = AuthService.NowUnixMs(), Provider = "local" };
+                            else
+                            {
+                                _profile.Username = clean;
+                                _profile.UsernameChangedAtMs = AuthService.NowUnixMs();
+                            }
+                            AuthService.SaveProfile(_profile);
+                            ResetChatNotifyState();
+                            UpdateAvatarUI();
+                            res["error"] = "";
+                            res["username"] = clean;
+                            res["nextChangeMs"] = AuthService.GetUsernameNextChangeMs(_profile);
+                            string nCopy = _profile.Name;
+                            Task.Factory.StartNew(delegate { ChatBackend.RegisterOrTouchUser(clean, nCopy); });
+                        }
+                    }
+                    _homeView.CoreWebView2.PostWebMessageAsJson(js.Serialize(res));
+                    return;
+                }
+                if (act == "sync_chats")
+                {
+                    string myUser = _profile != null ? (_profile.Username ?? "") : "";
+                    if (string.IsNullOrEmpty(myUser)) return;
+                    Task.Factory.StartNew(delegate
+                    {
+                        bool ok;
+                        List<OnlineMessage> msgs = ChatBackend.FetchAllForUser(myUser, out ok);
+                        if (_closing || IsDisposed || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
+                        List<string> peerList = new List<string>();
+                        HashSet<string> peerSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        List<Dictionary<string, object>> arr = new List<Dictionary<string, object>>(msgs.Count);
+                        for (int i = 0; i < msgs.Count; i++)
+                        {
+                            string peer = string.Equals(msgs[i].FromUser, myUser, StringComparison.OrdinalIgnoreCase)
+                                ? msgs[i].ToUser : msgs[i].FromUser;
+                            if (!string.IsNullOrEmpty(peer) && peerSeen.Add(peer))
+                                peerList.Add(peer);
+                            Dictionary<string, object> md = new Dictionary<string, object>();
+                            md["id"] = msgs[i].Id;
+                            md["from"] = msgs[i].FromUser;
+                            md["to"] = msgs[i].ToUser;
+                            md["text"] = msgs[i].Body;
+                            md["ts"] = msgs[i].TsMs;
+                            arr.Add(md);
+                        }
+                        Dictionary<string, string> usersMap = ok ? ChatBackend.GetUsersMap(peerList) : new Dictionary<string, string>();
+                        Dictionary<string, object> payload = new Dictionary<string, object>();
+                        payload["type"] = "chat_sync";
+                        payload["ok"] = ok;
+                        payload["messages"] = arr;
+                        payload["users"] = usersMap;
+                        try
+                        {
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (_closing || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
+                                _homeView.CoreWebView2.PostWebMessageAsJson(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(payload));
+                            }));
+                        }
+                        catch { }
+                    });
+                    return;
+                }
+                if (act == "send_online_msg")
+                {
+                    string myUser = _profile != null ? (_profile.Username ?? "") : "";
+                    object oTo, oText, oTmp;
+                    string toUser = msg.TryGetValue("to", out oTo) ? Convert.ToString(oTo) : "";
+                    string text = msg.TryGetValue("text", out oText) ? Convert.ToString(oText) : "";
+                    string tmpId = msg.TryGetValue("tmpId", out oTmp) ? Convert.ToString(oTmp) : "";
+                    string myName = _profile != null ? (_profile.Name ?? myUser) : myUser;
+                    Task.Factory.StartNew(delegate
+                    {
+                        ChatBackend.RegisterOrTouchUser(myUser, myName);
+                        string err;
+                        OnlineMessage saved = ChatBackend.SendMessage(myUser, toUser, text, out err);
+                        if (_closing || IsDisposed || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
+                        Dictionary<string, object> payload = new Dictionary<string, object>();
+                        payload["type"] = "chat_sent";
+                        payload["ok"] = (saved != null);
+                        payload["tmpId"] = tmpId;
+                        payload["to"] = toUser;
+                        payload["error"] = err ?? "";
+                        if (saved != null)
+                        {
+                            payload["id"] = saved.Id;
+                            payload["ts"] = saved.TsMs;
+                        }
+                        try
+                        {
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (_closing || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
+                                _homeView.CoreWebView2.PostWebMessageAsJson(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(payload));
+                            }));
+                        }
+                        catch { }
+                    });
+                    return;
+                }
+                if (act == "check_user")
+                {
+                    object oCU;
+                    string rawU = msg.TryGetValue("username", out oCU) ? Convert.ToString(oCU) : "";
+                    string cleanU = AuthService.NormalizeUsername(rawU);
+                    Task.Factory.StartNew(delegate
+                    {
+                        Dictionary<string, object> payload = new Dictionary<string, object>();
+                        payload["type"] = "chat_user_check";
+                        payload["username"] = cleanU;
+                        if (!AuthService.IsValidUsername(cleanU))
+                        {
+                            payload["exists"] = false;
+                            payload["error"] = "Латиница, цифры, точка или _ (3–24 симв.)";
+                        }
+                        else
+                        {
+                            OnlineUser u = ChatBackend.GetUser(cleanU);
+                            if (u == null)
+                            {
+                                payload["exists"] = false;
+                                payload["error"] = "Пользователь @" + cleanU + " не найден. Он должен открыть TerraLume и задать этот юзернейм.";
+                            }
+                            else
+                            {
+                                payload["exists"] = true;
+                                payload["username"] = u.Username;
+                                payload["name"] = u.DisplayName;
+                            }
+                        }
+                        if (_closing || IsDisposed || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
+                        try
+                        {
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (_closing || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
+                                _homeView.CoreWebView2.PostWebMessageAsJson(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(payload));
+                            }));
+                        }
+                        catch { }
+                    });
+                    return;
+                }
+                if (act == "find_users")
+                {
+                    object oUQ;
+                    string uq = msg.TryGetValue("q", out oUQ) ? Convert.ToString(oUQ) : "";
+                    string myUser = _profile != null ? (_profile.Username ?? "") : "";
+                    Task.Factory.StartNew(delegate
+                    {
+                        List<OnlineUser> users = ChatBackend.SearchUsers(uq, myUser);
+                        if (_closing || IsDisposed || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
+                        List<Dictionary<string, string>> arr = new List<Dictionary<string, string>>(users.Count);
+                        for (int i = 0; i < users.Count; i++)
+                        {
+                            Dictionary<string, string> ud = new Dictionary<string, string>();
+                            ud["username"] = users[i].Username;
+                            ud["name"] = users[i].DisplayName;
+                            arr.Add(ud);
+                        }
+                        Dictionary<string, object> payload = new Dictionary<string, object>();
+                        payload["type"] = "chat_users";
+                        payload["users"] = arr;
+                        try
+                        {
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (_closing || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
+                                _homeView.CoreWebView2.PostWebMessageAsJson(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(payload));
+                            }));
+                        }
+                        catch { }
+                    });
+                    return;
+                }
+                if (act == "get_host_time")
+                {
+                    DateTime hnow = DateTime.Now;
+                    Dictionary<string, object> tres = new Dictionary<string, object>();
+                    tres["type"] = "host_time";
+                    tres["y"] = hnow.Year;
+                    tres["mo"] = hnow.Month;
+                    tres["d"] = hnow.Day;
+                    tres["h"] = hnow.Hour;
+                    tres["mi"] = hnow.Minute;
+                    tres["s"] = hnow.Second;
+                    tres["ms"] = hnow.Millisecond;
+                    _homeView.CoreWebView2.PostWebMessageAsJson(js.Serialize(tres));
+                    return;
+                }
+                if (act == "save_home_shortcuts")
+                {
+                    object oHs;
+                    string hsData = msg.TryGetValue("data", out oHs) ? Convert.ToString(oHs) : "";
+                    SearchEngine.HomeShortcutsStore.SaveJson(hsData);
+                    return;
+                }
+                if (act == "save_chats")
+                {
+                    object oData;
+                    string data = msg.TryGetValue("data", out oData) ? Convert.ToString(oData) : "";
+                    string acctKey = _profile != null ? (!string.IsNullOrEmpty(_profile.Email) ? _profile.Email : _profile.Username) : "";
+                    SearchEngine.ChatStore.SaveJson(acctKey, data);
+                    return;
+                }
+                if (act == "remove_recent")
+                {
+                    object oTarget;
+                    string tgt = msg.TryGetValue("target", out oTarget) ? Convert.ToString(oTarget) : "";
+                    if (!string.IsNullOrEmpty(tgt))
+                        HistoryStore.RemoveByTarget(tgt);
+                    return;
+                }
+                if (act != "suggest") return;
+
+                object oQ, oSeq, oRemote;
+                string q = msg.TryGetValue("q", out oQ) ? (Convert.ToString(oQ) ?? "").Trim() : "";
+                int seq = msg.TryGetValue("seq", out oSeq) ? Convert.ToInt32(oSeq) : 0;
+                bool wantRemote = msg.TryGetValue("remote", out oRemote) && Convert.ToBoolean(oRemote);
+                _homeSuggestSeq = seq;
+
+                if (!wantRemote)
+                {
+                    List<SuggestItem> instant = string.IsNullOrEmpty(q)
+                        ? HistoryStore.Match("", 8)
+                        : BuildSuggestionList(q, AutocompleteService.GetInstantCached(q));
+                    PostHomeSuggestions(seq, instant);
+                    return;
+                }
+
+                if (q.Length < 1 || (!q.Contains(" ") && HostRe.IsMatch(q)))
+                    return;
+
+                // Сразу пушим локальные + кэш (если в кэше уже есть — без ожидания сети)
+                List<string> cachedNow = AutocompleteService.GetInstantCached(q);
+                if (cachedNow.Count > 0)
+                    PostHomeSuggestions(seq, BuildSuggestionList(q, cachedNow));
+
+                Task.Factory.StartNew(delegate
+                {
+                    List<SuggestItem> merged = null;
+                    try
+                    {
+                        List<string> remote = AutocompleteService.FetchRemoteSuggestions(q);
+                        if (remote != null && remote.Count > 0)
+                            merged = BuildSuggestionList(q, remote);
+                    }
+                    catch { }
+                    if (merged == null || _closing || IsDisposed)
+                        return;
+                    try
+                    {
+                        BeginInvoke((Action)(delegate
+                        {
+                            if (seq != _homeSuggestSeq || _closing || !_homeReady || _homeView == null || _homeView.IsDisposed)
+                                return;
+                            PostHomeSuggestions(seq, merged);
+                        }));
+                    }
+                    catch { }
+                });
+            }
+            catch { }
+        }
+
+        private void PostHomeSuggestions(int seq, List<SuggestItem> items)
+        {
+            if (!_homeReady || _homeView == null || _homeView.IsDisposed)
+                return;
+            PostSuggestionsToWebView(_homeView, seq, items);
+        }
+
+        private static void PostSuggestionsToWebView(WebView2 view, int seq, List<SuggestItem> items)
+        {
+            if (view == null || view.IsDisposed || view.CoreWebView2 == null)
+                return;
+            try
+            {
+                List<Dictionary<string, string>> arr = new List<Dictionary<string, string>>(items != null ? items.Count : 0);
+                if (items != null)
+                {
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        Dictionary<string, string> d = new Dictionary<string, string>();
+                        d["kind"] = items[i].Kind ?? "search";
+                        d["label"] = items[i].Label ?? "";
+                        d["sub"] = items[i].SubText ?? "";
+                        d["target"] = items[i].Target ?? "";
+                        arr.Add(d);
+                    }
+                }
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["type"] = "suggestions";
+                payload["seq"] = seq;
+                payload["items"] = arr;
+                System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+                view.CoreWebView2.PostWebMessageAsJson(js.Serialize(payload));
+            }
+            catch { }
+        }
+
+        private BrowserTab CurrentTab()
+        {
+            if (_showingHome)
+                return null;
+            int idx = _tabStrip.SelectedIndex;
+            if (idx >= 0 && idx < _tabs.Count)
+                return _tabs[idx];
+            return null;
+        }
+
+        private async void AddTab(string url, bool switchTo)
+        {
+            if (_env == null) return;
+            BrowserTab tab = new BrowserTab();
+            WebView2 view = new WebView2();
+            view.Dock = DockStyle.Fill;
+            view.DefaultBackgroundColor = Color.White;
+            view.Visible = false;
+            view.KeyDown += delegate (object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.F11)
+                {
+                    e.Handled = true;
+                    ToggleFullscreen();
+                }
+            };
+            tab.View = view;
+            tab.LogicalUrl = url ?? NewTabUrl;
+
+            _tabs.Add(tab);
+            _contentHost.Controls.Add(view);
+            int idx = _tabStrip.AddTab("Новая вкладка");
+
+            if (switchTo)
+            {
+                _userEditingAddress = false;
+                DismissSuggestions();
+                SelectTab(idx);
+            }
+
+            try
+            {
+                await view.EnsureCoreWebView2Async(_env);
+                if (_closing || view.IsDisposed) return;
+
+                tab.Ready = true;
+                CoreWebView2 core = view.CoreWebView2;
+                core.Profile.PreferredColorScheme = _cfg.IsDark
+                    ? CoreWebView2PreferredColorScheme.Dark
+                    : CoreWebView2PreferredColorScheme.Light;
+                core.WebMessageReceived += delegate (object s, CoreWebView2WebMessageReceivedEventArgs args)
+                {
+                    OnWebMessage(tab, args.TryGetWebMessageAsString());
+                };
+                core.Settings.AreDefaultContextMenusEnabled = true;
+                core.Settings.AreDevToolsEnabled = true;
+                core.Settings.IsStatusBarEnabled = false;
+                core.ContextMenuRequested += delegate (object s, CoreWebView2ContextMenuRequestedEventArgs args)
+                {
+                    try
+                    {
+                        if (args.ContextMenuTarget != null &&
+                            args.ContextMenuTarget.Kind == CoreWebView2ContextMenuTargetKind.Image &&
+                            !string.IsNullOrEmpty(args.ContextMenuTarget.SourceUri))
+                        {
+                            string imgUri = args.ContextMenuTarget.SourceUri;
+                            CoreWebView2ContextMenuItem saveJpgItem = core.Environment.CreateContextMenuItem(
+                                "Сохранить фото как JPG…", null, CoreWebView2ContextMenuItemKind.Command);
+                            saveJpgItem.CustomItemSelected += delegate
+                            {
+                                BeginInvoke((Action)(delegate { SaveImageAsJpg(tab, imgUri, ""); }));
+                            };
+                            args.MenuItems.Insert(0, saveJpgItem);
+                        }
+                    }
+                    catch { }
+                };
+
+                core.NavigationStarting += delegate (object s, CoreWebView2NavigationStartingEventArgs args)
+                {
+                    if (args.Uri.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                    {
+                        args.Cancel = true;
+                        BeginInvoke((Action)(delegate { NavigateTab(tab, args.Uri); }));
+                        return;
+                    }
+                    // Не даём Chromium восстанавливать мёртвый скелетон NavigateToString кнопкой «Назад/Вперёд» (в т.ч. с кнопки мыши)!
+                    if (args.NavigationKind == CoreWebView2NavigationKind.BackOrForward &&
+                        (args.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
+                         args.Uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        if (!tab.IsNavigatingHistory && tab.BackStack.Count > 0 &&
+                            tab.BackStack.Peek().StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                        {
+                            args.Cancel = true;
+                            BeginInvoke((Action)(delegate { GoBackTab(tab); }));
+                            return;
+                        }
+                    }
+                    if (!args.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) &&
+                        !args.Uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Не перетираем LogicalUrl и SearchSeq до фактического перехода (SourceChanged),
+                        // иначе при сбое или нажатии «Обновить» Reload() перезагружал бы скелетоны поиска!
+                        tab.PendingUrl = args.Uri;
+                        tab.Loading = true;
+                        if (tab == CurrentTab())
+                            _loadBarFill.Width = Math.Max(40, _loadBarBg.Width / 4);
+                    }
+                };
+
+                core.NavigationCompleted += delegate (object s, CoreWebView2NavigationCompletedEventArgs args)
+                {
+                    tab.Loading = false;
+                    tab.PendingUrl = "";
+                    if (tab == CurrentTab())
+                    {
+                        _loadBarFill.Width = 0;
+                        UpdateNavButtons(tab);
+                    }
+                    if (args.IsSuccess && !tab.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                    {
+                        HistoryStore.Add(tab.Title, tab.LogicalUrl, false);
+                    }
+                    UpdateTabFaviconAsync(tab);
+                };
+
+                core.DocumentTitleChanged += delegate
+                {
+                    string dt = core.DocumentTitle;
+                    if (!string.IsNullOrEmpty(dt))
+                    {
+                        tab.Title = dt;
+                        int ti = _tabs.IndexOf(tab);
+                        if (ti >= 0) _tabStrip.SetTabTitle(ti, dt);
+                        if (tab == CurrentTab())
+                            Text = dt + " — " + AppName;
+                    }
+                };
+
+                core.SourceChanged += delegate
+                {
+                    string src = core.Source;
+                    if (!string.IsNullOrEmpty(src) && !src.StartsWith("about:", StringComparison.OrdinalIgnoreCase) && !src.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!tab.IsNavigatingHistory &&
+                            !string.IsNullOrEmpty(tab.LogicalUrl) &&
+                            !string.Equals(tab.LogicalUrl, src, StringComparison.OrdinalIgnoreCase))
+                        {
+                            PushBackHistory(tab, tab.LogicalUrl);
+                            tab.ForwardStack.Clear();
+                        }
+                        tab.IsNavigatingHistory = false;
+                        tab.SearchSeq++;
+                        tab.PendingUrl = "";
+                        tab.LogicalUrl = src;
+                        if (tab == CurrentTab())
+                        {
+                            UpdateAddressBar(tab);
+                            UpdateNavButtons(tab);
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(src) && !tab.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Если WebView2 всё же откатился на внутреннюю data:/about:blank — принудительно перерисовываем свежий поиск из стека!
+                        if (tab.BackStack.Count > 0 && tab.BackStack.Peek().StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                        {
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (_closing || tab.View.IsDisposed || !tab.Ready) return;
+                                GoBackTab(tab);
+                            }));
+                        }
+                        else
+                        {
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (_closing || tab.View.IsDisposed || !tab.Ready) return;
+                                tab.View.CoreWebView2.ExecuteScriptAsync("if(window.tlRequestMissingCells)window.tlRequestMissingCells();");
+                            }));
+                        }
+                    }
+                };
+
+                core.FaviconChanged += delegate
+                {
+                    UpdateTabFaviconAsync(tab);
+                };
+
+                core.IsDocumentPlayingAudioChanged += delegate
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (_closing || tab.View.IsDisposed || !tab.Ready) return;
+                        try
+                        {
+                            if (core.IsDocumentPlayingAudio)
+                            {
+                                _mediaTab = tab;
+                                _mediaDismissed = false;
+                            }
+                        }
+                        catch { }
+                        PollActiveMediaTabAsync();
+                    }));
+                };
+
+                core.IsMutedChanged += delegate
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (_closing || tab.View.IsDisposed || !tab.Ready) return;
+                        if (_mediaTab == tab) PollActiveMediaTabAsync();
+                    }));
+                };
+
+                core.ContainsFullScreenElementChanged += delegate
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (_closing || tab.View.IsDisposed) return;
+                        if (tab == CurrentTab())
+                            SetFullscreen(core.ContainsFullScreenElement);
+                    }));
+                };
+
+                core.NewWindowRequested += delegate (object s, CoreWebView2NewWindowRequestedEventArgs args)
+                {
+                    args.Handled = true;
+                    string target = args.Uri;
+                    if (!string.IsNullOrEmpty(target))
+                        BeginInvoke((Action)(delegate { AddTab(target, true); }));
+                };
+
+                NavigateTab(tab, tab.LogicalUrl);
+                if (switchTo && tab.LogicalUrl == NewTabUrl && !_addressBar.Focused && !_userEditingAddress)
+                {
+                    _suppressSuggest = true;
+                    _addressBar.Focus();
+                    _suppressSuggest = false;
+                    DismissSuggestions();
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!_closing)
+                    MessageBox.Show("Ошибка вкладки: " + ex.Message, AppName);
+            }
+        }
+
+        private void ReloadTab(BrowserTab t)
+        {
+            if (t == null || !t.Ready || t.View.IsDisposed)
+                return;
+            string u = t.LogicalUrl ?? "";
+            if (u.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+            {
+                NavigateTab(t, u);
+                return;
+            }
+            string src = "";
+            try { src = t.View.CoreWebView2.Source ?? ""; } catch { }
+            if (string.IsNullOrEmpty(src) ||
+                src.StartsWith("about:", StringComparison.OrdinalIgnoreCase) ||
+                src.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrEmpty(u))
+                    NavigateTab(t, u);
+                return;
+            }
+            t.View.CoreWebView2.Reload();
+        }
+
+        private static void PushBackHistory(BrowserTab tab, string url)
+        {
+            if (tab == null || string.IsNullOrEmpty(url)) return;
+            if (url.Equals(NewTabUrl, StringComparison.OrdinalIgnoreCase)) return;
+            if (tab.BackStack.Count > 0 && string.Equals(tab.BackStack.Peek(), url, StringComparison.OrdinalIgnoreCase))
+                return;
+            if (tab.BackStack.Count >= 50)
+            {
+                string[] arr = tab.BackStack.ToArray();
+                tab.BackStack.Clear();
+                for (int i = Math.Min(arr.Length - 1, 39); i >= 0; i--)
+                    tab.BackStack.Push(arr[i]);
+            }
+            tab.BackStack.Push(url);
+        }
+
+        private void GoBackTab(BrowserTab t)
+        {
+            if (t == null || !t.Ready || t.View.IsDisposed) return;
+            if (t.BackStack.Count > 0)
+            {
+                string prev = t.BackStack.Pop();
+                if (!string.IsNullOrEmpty(t.LogicalUrl) && !string.Equals(t.LogicalUrl, prev, StringComparison.OrdinalIgnoreCase))
+                    t.ForwardStack.Push(t.LogicalUrl);
+
+                if (prev.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                {
+                    NavigateTab(t, prev, true);
+                    return;
+                }
+                t.IsNavigatingHistory = true;
+                t.SearchSeq++;
+                t.PendingUrl = "";
+                t.LogicalUrl = prev;
+                if (t == CurrentTab())
+                {
+                    UpdateAddressBar(t, true);
+                    UpdateNavButtons(t);
+                }
+                string src = "";
+                try { src = t.View.CoreWebView2.Source ?? ""; } catch { }
+                if (!string.IsNullOrEmpty(src) && !src.StartsWith("about:", StringComparison.OrdinalIgnoreCase) && !src.StartsWith("data:", StringComparison.OrdinalIgnoreCase) && t.View.CoreWebView2.CanGoBack)
+                    t.View.CoreWebView2.GoBack();
+                else
+                    t.View.CoreWebView2.Navigate(prev);
+                return;
+            }
+            if (t.View.CoreWebView2.CanGoBack)
+                t.View.CoreWebView2.GoBack();
+        }
+
+        private void GoForwardTab(BrowserTab t)
+        {
+            if (t == null || !t.Ready || t.View.IsDisposed) return;
+            if (t.ForwardStack.Count > 0)
+            {
+                string next = t.ForwardStack.Pop();
+                if (!string.IsNullOrEmpty(t.LogicalUrl) && !string.Equals(t.LogicalUrl, next, StringComparison.OrdinalIgnoreCase))
+                    PushBackHistory(t, t.LogicalUrl);
+
+                if (next.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                {
+                    NavigateTab(t, next, true);
+                    return;
+                }
+                t.IsNavigatingHistory = true;
+                t.SearchSeq++;
+                t.PendingUrl = "";
+                t.LogicalUrl = next;
+                if (t == CurrentTab())
+                {
+                    UpdateAddressBar(t, true);
+                    UpdateNavButtons(t);
+                }
+                string src = "";
+                try { src = t.View.CoreWebView2.Source ?? ""; } catch { }
+                if (!string.IsNullOrEmpty(src) && !src.StartsWith("about:", StringComparison.OrdinalIgnoreCase) && !src.StartsWith("data:", StringComparison.OrdinalIgnoreCase) && t.View.CoreWebView2.CanGoForward)
+                    t.View.CoreWebView2.GoForward();
+                else
+                    t.View.CoreWebView2.Navigate(next);
+                return;
+            }
+            if (t.View.CoreWebView2.CanGoForward)
+                t.View.CoreWebView2.GoForward();
+        }
+
+        private void NavigateTab(BrowserTab tab, string target)
+        {
+            NavigateTab(tab, target, false);
+        }
+
+        private void NavigateTab(BrowserTab tab, string target, bool fromHistory)
+        {
+            if (tab == null || !tab.Ready || tab.View.IsDisposed)
+                return;
+
+            string url = (target ?? "").Trim();
+            if (url.Length == 0)
+                url = NewTabUrl;
+
+            if (!fromHistory && !string.IsNullOrEmpty(tab.LogicalUrl) && !string.Equals(tab.LogicalUrl, url, StringComparison.OrdinalIgnoreCase))
+            {
+                PushBackHistory(tab, tab.LogicalUrl);
+                tab.ForwardStack.Clear();
+            }
+
+            tab.IsNavigatingHistory = false;
+            tab.SearchSeq++;
+            int mySeq = tab.SearchSeq;
+            tab.LogicalUrl = url;
+            int idx = _tabs.IndexOf(tab);
+            if (tab == CurrentTab())
+            {
+                LayoutSearchRow();
+                UpdateNavButtons(tab);
+            }
+
+            if (url.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+            {
+                Uri u;
+                if (!Uri.TryCreate(url, UriKind.Absolute, out u))
+                    url = NewTabUrl;
+                Uri.TryCreate(url, UriKind.Absolute, out u);
+                string host = (u != null ? u.Host : "newtab").ToLowerInvariant();
+
+                if (host == "home")
+                {
+                    ShowHome();
+                    return;
+                }
+
+                if (host == "history")
+                {
+                    tab.LogicalUrl = HistoryUrl;
+                    tab.Title = "История";
+                    if (idx >= 0)
+                    {
+                        _tabStrip.SetTabTitle(idx, tab.Title);
+                        _tabStrip.SetTabFavicon(idx, CreateBrandIconBitmap());
+                    }
+                    tab.View.CoreWebView2.NavigateToString(SearchEngine.RenderHistoryHtml(_cfg, HistoryStore.GetAll()));
+                    if (tab == CurrentTab())
+                    {
+                        Text = "История — " + AppName;
+                        UpdateAddressBar(tab, true);
+                        tab.View.Focus();
+                    }
+                    return;
+                }
+
+                if (host == "settings")
+                {
+                    tab.Title = "Настройки";
+                    if (idx >= 0)
+                    {
+                        _tabStrip.SetTabTitle(idx, tab.Title);
+                        _tabStrip.SetTabFavicon(idx, CreateBrandIconBitmap());
+                    }
+                    tab.View.CoreWebView2.NavigateToString(SearchEngine.RenderSettingsHtml(_cfg));
+                    if (tab == CurrentTab())
+                    {
+                        Text = "Настройки — " + AppName;
+                        UpdateAddressBar(tab, true);
+                        tab.View.Focus();
+                    }
+                    return;
+                }
+
+                if (host == "search")
+                {
+                    string q = ExtractQueryParam(u != null ? u.Query : "", "q");
+                    string tabMode = ExtractQueryParam(u != null ? u.Query : "", "tab").ToLowerInvariant();
+                    string pageStr = ExtractQueryParam(u != null ? u.Query : "", "page");
+                    int pageNum = 1;
+                    if (!int.TryParse(pageStr, out pageNum) || pageNum < 1)
+                        pageNum = 1;
+                    bool isImages = (tabMode == "images");
+                    if (q.Length == 0)
+                    {
+                        NavigateTab(tab, NewTabUrl);
+                        return;
+                    }
+                    tab.Title = q + (isImages ? " — Картинки TerraLume" : (pageNum > 1 ? " — стр. " + pageNum + " — Поиск TerraLume" : " — Поиск TerraLume"));
+                    if (pageNum == 1)
+                        HistoryStore.Add(q, url, true);
+                    if (idx >= 0)
+                    {
+                        _tabStrip.SetTabTitle(idx, tab.Title);
+                        _tabStrip.SetTabFavicon(idx, CreateBrandIconBitmap());
+                    }
+                    string reqUrl = url;
+                    if (tab == CurrentTab())
+                    {
+                        Text = tab.Title + " — " + AppName;
+                        UpdateAddressBar(tab, true);
+                    }
+                    if (isImages)
+                    {
+                        tab.View.CoreWebView2.NavigateToString(SearchEngine.RenderLoadingHtml(q, _cfg));
+                        Task.Factory.StartNew(delegate
+                        {
+                            ImageSearchResponse imgResp = SearchEngine.SearchImages(q, _cfg.SafeSearch);
+                            string htmlOut = SearchEngine.RenderImagesHtml(imgResp, _cfg);
+                            if (_closing || IsDisposed) return;
+                            try
+                            {
+                                BeginInvoke((Action)(delegate
+                                {
+                                    if (_closing || tab.View.IsDisposed || tab.SearchSeq != mySeq)
+                                        return;
+                                    tab.View.CoreWebView2.NavigateToString(htmlOut);
+                                    if (tab == CurrentTab())
+                                        _loadBarFill.Width = 0;
+                                }));
+                            }
+                            catch { }
+                        });
+                        return;
+                    }
+
+                    // 0 мс мгновенный показ 3 колонок (Сайты | Картинки | Видео) — каждая ячейка догружается независимо и параллельно!
+                    SearchResponse cachedWeb = SearchEngine.TryGetCachedWebResponse(q, pageNum);
+                    SearchResponse shellResp = cachedWeb ?? new SearchResponse { Query = q, Page = pageNum, Results = null };
+                    tab.View.CoreWebView2.NavigateToString(SearchEngine.RenderSearchHtml(shellResp, _cfg));
+                    if (tab == CurrentTab())
+                        _loadBarFill.Width = (cachedWeb != null) ? 0 : (_loadBarBg.Width / 2);
+
+                    tab.ActiveSearchSeq = mySeq;
+                    Task<SearchResponse> webTaskForAi = null;
+                    if (cachedWeb == null)
+                    {
+                        Task<SearchResponse> webTask = Task.Factory.StartNew<SearchResponse>(delegate
+                        {
+                            try { return SearchEngine.Search(q, pageNum); } catch { return new SearchResponse { Query = q, Page = pageNum, Results = new List<SearchResult>(), Error = "Ошибка поиска." }; }
+                        });
+                        webTaskForAi = webTask;
+                        PushSideSitesWhenReady(tab, mySeq, q, pageNum, webTask);
+                    }
+                    if (pageNum == 1 && SearchEngine.TryGetCachedAiOverview(q) == null)
+                    {
+                        SearchResponse aiSeedWeb = cachedWeb;
+                        Task<SearchResponse> aiWebTask = webTaskForAi;
+                        Task<AiOverviewResponse> aiTask = Task.Factory.StartNew<AiOverviewResponse>(delegate
+                        {
+                            try
+                            {
+                                SearchResponse wr = aiSeedWeb;
+                                if (wr == null && aiWebTask != null)
+                                    try { wr = aiWebTask.Result; } catch { }
+                                return SearchEngine.BuildAiOverview(q, wr);
+                            }
+                            catch { return null; }
+                        });
+                        PushSideAiWhenReady(tab, mySeq, aiTask);
+                    }
+                    if (SearchEngine.TryGetCachedImages(q, true) == null)
+                    {
+                        Task<ImageSearchResponse> parallelImgTask = Task.Factory.StartNew<ImageSearchResponse>(delegate
+                        {
+                            try { return SearchEngine.SearchImages(q, true); } catch { return null; }
+                        });
+                        PushSideImagesWhenReady(tab, mySeq, parallelImgTask);
+                    }
+                    if (SearchEngine.TryGetCachedVideoResponse(q) == null)
+                    {
+                        Task<VideoSearchResponse> parallelVidTask = Task.Factory.StartNew<VideoSearchResponse>(delegate
+                        {
+                            try { return SearchEngine.SearchVideos(q); } catch { return null; }
+                        });
+                        PushSideVideosWhenReady(tab, mySeq, parallelVidTask);
+                    }
+                    if (SearchEngine.TryGetCachedShopResponse(q) == null)
+                    {
+                        Task<ShopSearchResponse> parallelShopTask = Task.Factory.StartNew<ShopSearchResponse>(delegate
+                        {
+                            try { return SearchEngine.SearchShopping(q); } catch { return null; }
+                        });
+                        PushSideShopWhenReady(tab, mySeq, parallelShopTask);
+                    }
+                    return;
+                }
+
+                // newtab
+                tab.LogicalUrl = NewTabUrl;
+                tab.Title = "Новая вкладка";
+                if (idx >= 0)
+                {
+                    _tabStrip.SetTabTitle(idx, tab.Title);
+                    _tabStrip.SetTabFavicon(idx, CreateBrandIconBitmap());
+                }
+                tab.View.CoreWebView2.NavigateToString(SearchEngine.RenderNewTabHtml(_cfg, HistoryStore.GetAll()));
+                if (tab == CurrentTab())
+                {
+                    LayoutSearchRow();
+                    Text = "Новая вкладка — " + AppName;
+                    if (!_userEditingAddress)
+                        UpdateAddressBar(tab, true);
+                }
+                return;
+            }
+
+            if (tab == CurrentTab())
+            {
+                _loadBarFill.Width = Math.Max(40, _loadBarBg.Width / 4);
+                UpdateAddressBar(tab, true);
+            }
+            tab.View.CoreWebView2.Navigate(url);
+        }
+
+        private void SendSideImagesPayload(BrowserTab tab, ImageSearchResponse imgResp)
+        {
+            List<Dictionary<string, object>> arr = new List<Dictionary<string, object>>();
+            if (imgResp != null && imgResp.Results != null)
+            {
+                int lim = Math.Min(30, imgResp.Results.Count);
+                for (int i = 0; i < lim; i++)
+                {
+                    ImageResult im = imgResp.Results[i];
+                    Dictionary<string, object> d = new Dictionary<string, object>();
+                    d["title"] = im.Title ?? "";
+                    d["thumb"] = im.ThumbUrl ?? "";
+                    d["img"] = im.ImageUrl ?? "";
+                    d["page"] = im.PageUrl ?? "";
+                    d["dom"] = im.Domain ?? "";
+                    d["nsfw"] = im.IsSensitive;
+                    arr.Add(d);
+                }
+            }
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["type"] = "side_images";
+            payload["items"] = arr;
+            payload["vqd"] = imgResp != null ? (imgResp.Vqd ?? "") : "";
+            payload["next"] = imgResp != null ? (imgResp.NextPath ?? "") : "";
+            System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+            tab.View.CoreWebView2.PostWebMessageAsJson(js.Serialize(payload));
+        }
+
+        private void SendSideAiPayload(BrowserTab tab, AiOverviewResponse aiResp)
+        {
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["type"] = "side_ai";
+            payload["html"] = SearchEngine.RenderAiOverviewInnerHtml(aiResp);
+            payload["badge"] = (aiResp != null && !string.IsNullOrEmpty(aiResp.Badge)) ? aiResp.Badge : "Обзор от ИИ";
+            payload["wikiHtml"] = (aiResp != null && aiResp.Wiki != null) ? SearchEngine.RenderWikiCardHtml(aiResp.Wiki) : "";
+            System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+            tab.View.CoreWebView2.PostWebMessageAsJson(js.Serialize(payload));
+        }
+
+        private void PushSideAiWhenReady(BrowserTab tab, int mySeq, Task<AiOverviewResponse> aiTask)
+        {
+            Task.Factory.StartNew(delegate
+            {
+                AiOverviewResponse aiResp = null;
+                try { aiResp = aiTask.Result; } catch { }
+                if (_closing || IsDisposed) return;
+                try
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (_closing || tab.View.IsDisposed || !tab.Ready || tab.SearchSeq != mySeq)
+                            return;
+                        SendSideAiPayload(tab, aiResp);
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        private void SendSideSitesPayload(BrowserTab tab, SearchResponse webResp)
+        {
+            string metaLine;
+            string inner = SearchEngine.RenderSitesInnerHtml(webResp, out metaLine);
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["type"] = "side_sites";
+            payload["html"] = inner;
+            payload["meta"] = metaLine;
+            payload["wikiHtml"] = (webResp != null && webResp.Wiki != null) ? SearchEngine.RenderWikiCardHtml(webResp.Wiki) : "";
+            System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+            js.MaxJsonLength = 12 * 1024 * 1024;
+            tab.View.CoreWebView2.PostWebMessageAsJson(js.Serialize(payload));
+        }
+
+        private void PushSideSitesWhenReady(BrowserTab tab, int mySeq, string query, int pageNum, Task<SearchResponse> webTask)
+        {
+            Task.Factory.StartNew(delegate
+            {
+                SearchResponse webResp = null;
+                try { webResp = webTask.Result; } catch { }
+                if (webResp == null)
+                    webResp = new SearchResponse { Query = query, Page = pageNum, Results = new List<SearchResult>(), Error = "Не удалось загрузить результаты поиска." };
+                if (_closing || IsDisposed) return;
+                try
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (_closing || tab.View.IsDisposed || !tab.Ready || tab.SearchSeq != mySeq)
+                            return;
+                        SendSideSitesPayload(tab, webResp);
+                        if (tab == CurrentTab())
+                            _loadBarFill.Width = 0;
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        private void SendSideVideosPayload(BrowserTab tab, VideoSearchResponse vidResp)
+        {
+            List<Dictionary<string, object>> arr = new List<Dictionary<string, object>>();
+            if (vidResp != null && vidResp.Results != null)
+            {
+                for (int i = 0; i < vidResp.Results.Count; i++)
+                {
+                    VideoResult v = vidResp.Results[i];
+                    Dictionary<string, object> d = new Dictionary<string, object>();
+                    d["title"] = v.Title ?? "";
+                    d["url"] = v.Url ?? "";
+                    d["thumb"] = v.ThumbUrl ?? "";
+                    d["author"] = v.Author ?? "";
+                    d["dur"] = SearchEngine.FormatDuration(v.DurationSec);
+                    d["views"] = SearchEngine.FormatViews(v.Views);
+                    d["dom"] = v.Domain ?? "rutube.ru";
+                    d["nsfw"] = v.IsSensitive;
+                    arr.Add(d);
+                }
+            }
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["type"] = "side_videos";
+            payload["items"] = arr;
+            System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+            tab.View.CoreWebView2.PostWebMessageAsJson(js.Serialize(payload));
+        }
+
+        private void SendSideShopPayload(BrowserTab tab, ShopSearchResponse shopResp)
+        {
+            List<Dictionary<string, object>> arr = new List<Dictionary<string, object>>();
+            if (shopResp != null && shopResp.Results != null)
+            {
+                for (int i = 0; i < shopResp.Results.Count; i++)
+                {
+                    ShopResult s = shopResp.Results[i];
+                    Dictionary<string, object> d = new Dictionary<string, object>();
+                    d["title"] = s.Title ?? "";
+                    d["url"] = s.Url ?? "";
+                    d["thumb"] = s.ThumbUrl ?? "";
+                    d["dom"] = s.Domain ?? "";
+                    d["store"] = s.StoreName ?? "";
+                    d["price"] = s.Price ?? "";
+                    d["snip"] = s.Snippet ?? "";
+                    arr.Add(d);
+                }
+            }
+            Dictionary<string, object> payload = new Dictionary<string, object>();
+            payload["type"] = "side_shop";
+            payload["items"] = arr;
+            System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+            tab.View.CoreWebView2.PostWebMessageAsJson(js.Serialize(payload));
+        }
+
+        private void PushSideShopWhenReady(BrowserTab tab, int mySeq, Task<ShopSearchResponse> shopTask)
+        {
+            Task.Factory.StartNew(delegate
+            {
+                ShopSearchResponse shopResp = null;
+                try { shopResp = shopTask.Result; } catch { }
+                if (_closing || IsDisposed) return;
+                try
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (_closing || tab.View.IsDisposed || !tab.Ready || tab.SearchSeq != mySeq)
+                            return;
+                        SendSideShopPayload(tab, shopResp);
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        private void PushSideVideosWhenReady(BrowserTab tab, int mySeq, Task<VideoSearchResponse> vidTask)
+        {
+            Task.Factory.StartNew(delegate
+            {
+                VideoSearchResponse vidResp = null;
+                try { vidResp = vidTask.Result; } catch { }
+                if (_closing || IsDisposed) return;
+                try
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (_closing || tab.View.IsDisposed || !tab.Ready || tab.SearchSeq != mySeq)
+                            return;
+                        SendSideVideosPayload(tab, vidResp);
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        private void PushSideImagesWhenReady(BrowserTab tab, int mySeq, Task<ImageSearchResponse> imgTask)
+        {
+            Task.Factory.StartNew(delegate
+            {
+                ImageSearchResponse imgResp = null;
+                try { imgResp = imgTask.Result; } catch { }
+                if (_closing || IsDisposed) return;
+                try
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (_closing || tab.View.IsDisposed || !tab.Ready || tab.SearchSeq != mySeq)
+                            return;
+                        SendSideImagesPayload(tab, imgResp);
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        private void DismissSuggestions()
+        {
+            _suggestSeq++;
+            _suggestTimer.Stop();
+            _suggestPopup.HideNoFocus();
+        }
+
+        private void SelectTab(int index)
+        {
+            if (index < 0 || index >= _tabs.Count)
+                return;
+            _userEditingAddress = false;
+            DismissSuggestions();
+            _showingHome = false;
+            _tabStrip.SetHomeActive(false);
+            if (_homeView != null && !_homeView.IsDisposed)
+                _homeView.Visible = false;
+            _tabStrip.SetSelectedIndex(index);
+            for (int i = 0; i < _tabs.Count; i++)
+            {
+                _tabs[i].View.Visible = (i == index);
+            }
+            BrowserTab t = _tabs[index];
+            t.View.BringToFront();
+            LayoutSearchRow();
+            Text = t.Title + " — " + AppName;
+            _loadBarFill.Width = t.Loading ? Math.Max(40, _loadBarBg.Width / 3) : 0;
+            UpdateAddressBar(t, true);
+            UpdateNavButtons(t);
+        }
+
+        private void CloseTab(int index)
+        {
+            if (index < 0 || index >= _tabs.Count)
+                return;
+            BrowserTab tab = _tabs[index];
+            if (_mediaTab == tab)
+            {
+                _mediaTab = null;
+                _mediaDismissed = false;
+                PushMediaInactive();
+            }
+            _tabs.RemoveAt(index);
+            _contentHost.Controls.Remove(tab.View);
+            tab.View.Dispose();
+            _tabStrip.RemoveTab(index);
+
+            if (_tabs.Count == 0)
+            {
+                ShowHome();
+                return;
+            }
+            int next = Math.Min(index, _tabs.Count - 1);
+            SelectTab(next);
+        }
+
+        private void OnTabRightClicked(int index, Point pt)
+        {
+            if (index < 0 || index >= _tabs.Count) return;
+            BrowserTab tab = _tabs[index];
+            ContextMenuStrip tm = new ContextMenuStrip();
+            tm.ShowImageMargin = false;
+            tm.Font = new Font("Segoe UI", 9.25f);
+            tm.BackColor = _cfg.IsDark ? Color.FromArgb(41, 42, 45) : Color.White;
+            tm.ForeColor = _cfg.IsDark ? Color.FromArgb(232, 234, 237) : Color.FromArgb(32, 33, 36);
+
+            bool pinned = IsPinned(tab.LogicalUrl);
+            ToolStripMenuItem pinItem = new ToolStripMenuItem(pinned ? "Открепить" : "Закрепить ниже");
+            pinItem.Click += delegate
+            {
+                if (pinned)
+                {
+                    PinnedItem existing = FindPinned(tab.LogicalUrl);
+                    if (existing != null) UnpinItem(existing);
+                }
+                else
+                {
+                    PinTab(tab);
+                }
+            };
+            ToolStripMenuItem closeItem = new ToolStripMenuItem("Закрыть вкладку");
+            closeItem.Click += delegate { CloseTab(index); };
+            tm.Items.Add(pinItem);
+            tm.Items.Add(new ToolStripSeparator());
+            tm.Items.Add(closeItem);
+            tm.Show(_tabStrip, pt);
+        }
+
+        private bool IsPinned(string url)
+        {
+            return FindPinned(url) != null;
+        }
+
+        private PinnedItem FindPinned(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return null;
+            for (int i = 0; i < _pinnedItems.Count; i++)
+            {
+                if (string.Equals(_pinnedItems[i].Url, url, StringComparison.OrdinalIgnoreCase))
+                    return _pinnedItems[i];
+            }
+            return null;
+        }
+
+        private void PinTab(BrowserTab tab)
+        {
+            if (tab == null || string.IsNullOrEmpty(tab.LogicalUrl))
+                return;
+            if (tab.LogicalUrl.StartsWith("terralume://newtab", StringComparison.OrdinalIgnoreCase))
+                return;
+            if (IsPinned(tab.LogicalUrl))
+                return;
+
+            string title = tab.Title;
+            if (string.IsNullOrEmpty(title))
+                title = FaviconResolver.GetDomain(tab.LogicalUrl);
+            PinnedItem item = new PinnedItem { Title = title, Url = tab.LogicalUrl };
+            _pinnedItems.Add(item);
+            PinnedStore.Save(_pinnedItems);
+            _pinnedBar.SetItems(_pinnedItems);
+            LoadSinglePinnedIconAsync(item);
+        }
+
+        private void UnpinItem(PinnedItem item)
+        {
+            if (item == null) return;
+            for (int i = _pinnedItems.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(_pinnedItems[i].Url, item.Url, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_pinnedItems[i].Favicon != null)
+                        _pinnedItems[i].Favicon.Dispose();
+                    _pinnedItems.RemoveAt(i);
+                }
+            }
+            PinnedStore.Save(_pinnedItems);
+            _pinnedBar.SetItems(_pinnedItems);
+        }
+
+        private void OnPinnedClicked(PinnedItem item, bool newTab)
+        {
+            if (item == null || string.IsNullOrEmpty(item.Url)) return;
+            if (newTab)
+            {
+                AddTab(item.Url, true);
+                return;
+            }
+            // Если вкладка с таким адресом уже открыта — переключаемся на неё
+            for (int i = 0; i < _tabs.Count; i++)
+            {
+                if (string.Equals(_tabs[i].LogicalUrl, item.Url, StringComparison.OrdinalIgnoreCase))
+                {
+                    SelectTab(i);
+                    return;
+                }
+            }
+            BrowserTab cur = CurrentTab();
+            if (cur != null && cur.Ready)
+                NavigateTab(cur, item.Url);
+            else
+                AddTab(item.Url, true);
+        }
+
+        private void LoadPinnedIconsAsync()
+        {
+            for (int i = 0; i < _pinnedItems.Count; i++)
+                LoadSinglePinnedIconAsync(_pinnedItems[i]);
+        }
+
+        private void LoadSinglePinnedIconAsync(PinnedItem item)
+        {
+            if (item == null || string.IsNullOrEmpty(item.Url)) return;
+            if (item.Url.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+            {
+                _pinnedBar.RefreshIcon(item.Url, CreateBrandIconBitmap());
+                return;
+            }
+            string url = item.Url;
+            Task.Factory.StartNew(delegate
+            {
+                byte[] b = FaviconResolver.ResolveBytes(url);
+                Bitmap bmp = FaviconResolver.BytesToBitmap(b, 14);
+                if (bmp == null)
+                    bmp = FaviconResolver.CreateMonogramBitmap(FaviconResolver.GetDomain(url), 14);
+                if (_closing || IsDisposed) { bmp.Dispose(); return; }
+                try { BeginInvoke((Action)(delegate { _pinnedBar.RefreshIcon(url, bmp); })); }
+                catch { bmp.Dispose(); }
+            });
+        }
+
+        private void OnTabMoved(int fromIdx, int toIdx)
+        {
+            if (fromIdx >= 0 && fromIdx < _tabs.Count && toIdx >= 0 && toIdx < _tabs.Count)
+            {
+                BrowserTab item = _tabs[fromIdx];
+                _tabs.RemoveAt(fromIdx);
+                _tabs.Insert(toIdx, item);
+            }
+        }
+
+        private void SubmitAddress()
+        {
+            DismissSuggestions();
+            _userEditingAddress = false;
+            string target = ParseInput(_addressBar.Text);
+            if (target.Length == 0)
+                return;
+            if (string.Equals(target.TrimEnd('/'), HomeUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                ShowHome();
+                return;
+            }
+            BrowserTab tab = CurrentTab();
+            if (tab == null || _showingHome)
+            {
+                AddTab(target, true);
+                return;
+            }
+            NavigateTab(tab, target);
+            if (tab.Ready) tab.View.Focus();
+        }
+
+        private void ChooseSuggestion(SuggestItem item)
+        {
+            if (item == null) return;
+            _userEditingAddress = false;
+            DismissSuggestions();
+            _suppressSuggest = true;
+            _addressBar.Text = item.Kind == "search" ? item.Label : item.Target;
+            _suppressSuggest = false;
+            BrowserTab tab = CurrentTab();
+            if (tab == null || _showingHome)
+            {
+                AddTab(item.Target, true);
+                return;
+            }
+            NavigateTab(tab, item.Target);
+            if (tab.Ready) tab.View.Focus();
+        }
+
+        private void ShowHistoryDropdown()
+        {
+            if (!_addressBar.Focused || _closing)
+                return;
+            List<SuggestItem> hist = HistoryStore.Match("", 8);
+            if (hist.Count > 0)
+                ShowSuggestions(hist);
+        }
+
+        private void ShowInstantSuggestions()
+        {
+            if (!_addressBar.Focused || _closing)
+                return;
+            string raw = (_addressBar.Text ?? "").Trim();
+            List<string> cached = AutocompleteService.GetInstantCached(raw);
+            List<SuggestItem> local = BuildSuggestionList(raw, cached);
+            ShowSuggestions(local);
+        }
+
+        private void TriggerRemoteSuggestions()
+        {
+            if (!_addressBar.Focused || _closing)
+                return;
+
+            string raw = (_addressBar.Text ?? "").Trim();
+            int seq = ++_suggestSeq;
+
+            if (raw.Length < 1 || (!raw.Contains(" ") && HostRe.IsMatch(raw)))
+                return;
+
+            Task.Factory.StartNew(delegate
+            {
+                List<string> remote = AutocompleteService.FetchRemoteSuggestions(raw);
+                if (_closing || IsDisposed || remote == null || remote.Count == 0)
+                    return;
+                try
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (seq != _suggestSeq || !_addressBar.Focused || _closing)
+                            return;
+                        List<SuggestItem> merged = BuildSuggestionList(raw, remote);
+                        ShowSuggestions(merged);
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        private static List<SuggestItem> BuildSuggestionList(string raw, List<string> remote)
+        {
+            List<SuggestItem> list = new List<SuggestItem>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (!string.IsNullOrEmpty(raw))
+            {
+                string parsed = ParseInput(raw);
+                bool isUrl = !raw.Contains(" ") && HostRe.IsMatch(raw);
+                list.Add(new SuggestItem
+                {
+                    Kind = isUrl ? "url" : "search",
+                    Label = raw,
+                    SubText = isUrl ? "Перейти на сайт" : "Поиск TerraLume",
+                    Target = parsed
+                });
+                seen.Add(raw);
+                seen.Add(parsed);
+            }
+
+            List<SuggestItem> hist = HistoryStore.Match(raw, string.IsNullOrEmpty(raw) ? 6 : 3);
+            for (int i = 0; i < hist.Count && list.Count < 8; i++)
+            {
+                if (seen.Add(hist[i].Label) && seen.Add(hist[i].Target))
+                    list.Add(hist[i]);
+            }
+
+            if (remote != null)
+            {
+                for (int i = 0; i < remote.Count && list.Count < 8; i++)
+                {
+                    string s = remote[i];
+                    if (string.IsNullOrEmpty(s) || !seen.Add(s))
+                        continue;
+                    list.Add(new SuggestItem
+                    {
+                        Kind = "search",
+                        Label = s,
+                        SubText = "",
+                        Target = "terralume://search?q=" + Uri.EscapeDataString(s)
+                    });
+                }
+            }
+
+            return list;
+        }
+
+        private void ShowSuggestions(List<SuggestItem> items)
+        {
+            if (items == null || items.Count == 0 || !_addressBar.Focused)
+            {
+                _suggestPopup.HideNoFocus();
+                return;
+            }
+            Point screenPos = _addrWrap.PointToScreen(new Point(0, _addrWrap.Height + 4));
+            _suggestPopup.SetItems(items, screenPos, _addrWrap.Width, this);
+        }
+
+        private void UpdateAddressBar(BrowserTab tab, bool force = false)
+        {
+            if (tab == null || (!force && _addressBar.Focused))
+                return;
+            _suppressSuggest = true;
+            try
+            {
+                string u = tab.LogicalUrl ?? "";
+                if (u.Length == 0 || u.Equals(NewTabUrl, StringComparison.OrdinalIgnoreCase) || u.Equals(HomeUrl, StringComparison.OrdinalIgnoreCase))
+                {
+                    _addressBar.Text = "";
+                    return;
+                }
+                if (u.StartsWith("terralume://search", StringComparison.OrdinalIgnoreCase))
+                {
+                    Uri parsed;
+                    if (Uri.TryCreate(u, UriKind.Absolute, out parsed))
+                    {
+                        _addressBar.Text = ExtractQueryParam(parsed.Query, "q");
+                        return;
+                    }
+                }
+                _addressBar.Text = u;
+                _addressBar.SelectionStart = 0;
+            }
+            finally
+            {
+                _suppressSuggest = false;
+            }
+        }
+
+        private async void UpdateTabFaviconAsync(BrowserTab tab)
+        {
+            if (tab == null || !tab.Ready || tab.View.IsDisposed || _closing)
+                return;
+            if (tab.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                return;
+
+            string currentUrl = tab.LogicalUrl;
+            string domain = FaviconResolver.GetDomain(currentUrl);
+
+            // 1) WebView2 встроенный декодер (поддерживает ICO, PNG, JPG, GIF, WebP и SVG!)
+            try
+            {
+                Stream iconStream = await tab.View.CoreWebView2.GetFaviconAsync(CoreWebView2FaviconImageFormat.Png);
+                if (iconStream != null && !_closing && !tab.View.IsDisposed)
+                {
+                    using (iconStream)
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        iconStream.CopyTo(ms);
+                        if (ms.Length > 0)
+                        {
+                            ms.Position = 0;
+                            using (Image raw = Image.FromStream(ms))
+                            {
+                                Bitmap bmp = new Bitmap(raw, new Size(16, 16));
+                                int ti = _tabs.IndexOf(tab);
+                                if (ti >= 0)
+                                    _tabStrip.SetTabFavicon(ti, bmp);
+                                else
+                                    bmp.Dispose();
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 2) Читаем реальный <link rel*="icon"> прямо из DOM открытой страницы
+            string domIconUrl = null;
+            try
+            {
+                string js = "(function(){var ls=document.querySelectorAll('link[rel*=\"icon\"],link[rel*=\"apple-touch-icon\"]');for(var i=0;i<ls.length;i++){if(ls[i].href)return ls[i].href;}return '';})()";
+                string res = await tab.View.CoreWebView2.ExecuteScriptAsync(js);
+                if (!string.IsNullOrEmpty(res) && res.Length > 2)
+                {
+                    domIconUrl = res.Trim('"').Replace("\\/", "/");
+                }
+            }
+            catch { }
+
+            // 3) Универсальный FaviconResolver (кэш + DOM URL + HTML head + /favicon.ico + DuckDuckGo + Яндекс)
+            try
+            {
+                byte[] bytes = await Task.Factory.StartNew<byte[]>(delegate
+                {
+                    return FaviconResolver.ResolveBytes(currentUrl, domIconUrl);
+                });
+                if (_closing || tab.View.IsDisposed || tab.LogicalUrl != currentUrl)
+                    return;
+
+                Bitmap bmp = FaviconResolver.BytesToBitmap(bytes, 16);
+                if (bmp != null)
+                {
+                    int ti = _tabs.IndexOf(tab);
+                    if (ti >= 0) _tabStrip.SetTabFavicon(ti, bmp);
+                    else bmp.Dispose();
+                    return;
+                }
+            }
+            catch { }
+
+            // 4) Если у сайта вообще нет favicon в интернете — аккуратная монограмма домена
+            if (!string.IsNullOrEmpty(domain) && !_closing && !tab.View.IsDisposed && tab.LogicalUrl == currentUrl)
+            {
+                int ti = _tabs.IndexOf(tab);
+                if (ti >= 0)
+                    _tabStrip.SetTabFavicon(ti, FaviconResolver.CreateMonogramBitmap(domain, 16));
+            }
+        }
+
+        private Bitmap CreateBrandIconBitmap(int size = 16)
+        {
+            try
+            {
+                if (Icon != null)
+                {
+                    using (Icon small = new Icon(Icon, size, size))
+                        return small.ToBitmap();
+                }
+            }
+            catch { }
+            Bitmap bmp = new Bitmap(size, size);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (SolidBrush br = new SolidBrush(Color.FromArgb(15, 118, 110)))
+                    g.FillEllipse(br, 1, 1, size - 2, size - 2);
+            }
+            return bmp;
+        }
+
+        private void OnSystemPrefChanged(object sender, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+        {
+            if (_closing || IsDisposed || _cfg == null) return;
+            if (!string.Equals(_cfg.Theme, "system", StringComparison.OrdinalIgnoreCase)) return;
+            if (e.Category != Microsoft.Win32.UserPreferenceCategory.General && e.Category != Microsoft.Win32.UserPreferenceCategory.VisualStyle)
+                return;
+            try
+            {
+                if (InvokeRequired)
+                    BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) ApplyThemeToUI(true); }));
+                else
+                    ApplyThemeToUI(true);
+            }
+            catch { }
+        }
+
+        private void ApplyThemeToUI(bool reloadInternalTabs)
+        {
+            ApplyThemeToUI(reloadInternalTabs, "general", "themes");
+        }
+
+        private void ApplyThemeToUI(bool reloadInternalTabs, string settingsSection)
+        {
+            ApplyThemeToUI(reloadInternalTabs, settingsSection, "themes");
+        }
+
+        private void ApplyThemeToUI(bool reloadInternalTabs, string settingsSection, string customTab)
+        {
+            bool dark = _cfg.IsDark;
+            Color accent = _cfg.AccentColor;
+            string customBgHex = AppSettings.CleanHex(_cfg.CustomBgHex);
+            Color hostBg = dark ? Color.FromArgb(32, 33, 36) : Color.White;
+            if (!string.IsNullOrEmpty(customBgHex))
+            {
+                try { hostBg = ColorTranslator.FromHtml(customBgHex); } catch { }
+            }
+            Color rowBg = dark ? Color.FromArgb(53, 54, 58) : Color.White;
+            Color addrNormal = dark ? Color.FromArgb(32, 33, 36) : Color.FromArgb(241, 243, 244);
+            Color addrFocus = dark ? Color.FromArgb(32, 33, 36) : Color.White;
+            Color btnFg = dark ? Color.FromArgb(232, 234, 237) : Color.FromArgb(95, 99, 104);
+            Color btnHover = dark ? Color.FromArgb(68, 70, 74) : Color.FromArgb(241, 243, 244);
+            Color btnDown = dark ? Color.FromArgb(85, 88, 92) : Color.FromArgb(224, 226, 229);
+
+            BackColor = hostBg;
+            _contentHost.BackColor = hostBg;
+            _aiRail.ApplyTheme(dark, accent);
+            _aiPanel.ApplyTheme(dark, accent);
+            _vpnPanel.ApplyTheme(dark, accent);
+            _aiSplitter.BackColor = dark ? Color.FromArgb(46, 48, 52) : Color.FromArgb(232, 234, 237);
+            _searchRow.BackColor = rowBg;
+            _searchRow.Invalidate();
+            _loadBarBg.BackColor = rowBg;
+            _loadBarFill.BackColor = accent;
+
+            _addrWrap.BackColor = rowBg;
+            _addrWrap.FillNormal = addrNormal;
+            _addrWrap.FillFocused = addrFocus;
+            _addrWrap.FocusBorder = accent;
+            _addrWrap.Radius = _cfg.AddressRadius;
+            _addrWrap.Invalidate();
+
+            _addressBar.BackColor = _addressBar.Focused ? addrFocus : addrNormal;
+            _addressBar.ForeColor = dark ? Color.FromArgb(232, 234, 237) : Color.FromArgb(32, 33, 36);
+
+            Button[] navs = new Button[] { _backBtn, _fwdBtn, _reloadBtn, _menuBtn };
+            for (int i = 0; i < navs.Length; i++)
+            {
+                navs[i].BackColor = rowBg;
+                navs[i].ForeColor = btnFg;
+                navs[i].FlatAppearance.MouseOverBackColor = btnHover;
+                navs[i].FlatAppearance.MouseDownBackColor = btnDown;
+            }
+
+            _menu.BackColor = dark ? Color.FromArgb(41, 42, 45) : Color.White;
+            _menu.ForeColor = dark ? Color.FromArgb(232, 234, 237) : Color.FromArgb(32, 33, 36);
+            if (_profilePopover != null) _profilePopover.ApplyTheme(dark, accent);
+            _avatarBtn.BackColor = rowBg;
+            _avatarEmailLbl.BackColor = rowBg;
+            _avatarEmailLbl.ForeColor = dark ? Color.FromArgb(186, 192, 200) : Color.FromArgb(95, 99, 104);
+            UpdateVpnBtnTheme();
+            if (_profile != null) UpdateAvatarUI();
+
+            _tabStrip.ApplyTheme(dark, _cfg.ShowTabFavicons);
+            _tabStrip.SetShowNewTabButton(_cfg.AllowNewTabs);
+            _tabStrip.SetAccent(accent);
+            _pinnedBar.ApplyTheme(dark, accent);
+            _pinnedBar.Visible = !_showingWelcome && !_isFullscreen && _cfg.ShowPinnedBar;
+            _aiRail.Visible = !_showingWelcome && !_isFullscreen && _cfg.ShowAiRail;
+            if (!_cfg.ShowAiRail) CloseAiPanel();
+            _suggestPopup.ApplyTheme(dark, accent);
+
+            if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+            {
+                _homeView.DefaultBackgroundColor = !string.IsNullOrEmpty(customBgHex)
+                    ? hostBg
+                    : (dark ? Color.FromArgb(28, 29, 32) : Color.FromArgb(248, 250, 252));
+                _homeView.CoreWebView2.Profile.PreferredColorScheme = dark
+                    ? CoreWebView2PreferredColorScheme.Dark
+                    : CoreWebView2PreferredColorScheme.Light;
+                if (reloadInternalTabs)
+                    RefreshHomeContent();
+            }
+
+            for (int i = 0; i < _tabs.Count; i++)
+            {
+                BrowserTab t = _tabs[i];
+                if (t.Ready && !t.View.IsDisposed)
+                {
+                    t.View.DefaultBackgroundColor = hostBg;
+                    t.View.CoreWebView2.Profile.PreferredColorScheme = dark
+                        ? CoreWebView2PreferredColorScheme.Dark
+                        : CoreWebView2PreferredColorScheme.Light;
+                    if (reloadInternalTabs && t.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (t.LogicalUrl.StartsWith(SettingsUrl, StringComparison.OrdinalIgnoreCase))
+                            t.View.CoreWebView2.NavigateToString(SearchEngine.RenderSettingsHtml(_cfg, settingsSection, customTab));
+                        else
+                            NavigateTab(t, t.LogicalUrl);
+                    }
+                }
+            }
+        }
+
+        private static bool IsInternalSearchPage(BrowserTab tab)
+        {
+            if (tab == null || !tab.Ready || tab.View.IsDisposed) return false;
+            if (!string.IsNullOrEmpty(tab.LogicalUrl) && tab.LogicalUrl.StartsWith("terralume://search", StringComparison.OrdinalIgnoreCase))
+                return true;
+            string src = "";
+            try { src = tab.View.CoreWebView2.Source ?? ""; } catch { }
+            return src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+                || src.StartsWith("about:", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private bool RestoreSearchLogicalUrlIfNeeded(BrowserTab tab, string q, int page)
+        {
+            if (tab == null || string.IsNullOrEmpty(q)) return false;
+            if (!string.IsNullOrEmpty(tab.LogicalUrl) && tab.LogicalUrl.StartsWith("terralume://search", StringComparison.OrdinalIgnoreCase))
+                return false;
+            int pg = Math.Max(1, page);
+            string restoredUrl = "terralume://search?q=" + Uri.EscapeDataString(q) + "&tab=web" + (pg > 1 ? "&page=" + pg : "");
+            tab.SearchSeq++;
+            int mySeq = tab.SearchSeq;
+            tab.ActiveSearchSeq = mySeq;
+            tab.PendingUrl = "";
+            tab.LogicalUrl = restoredUrl;
+            tab.Title = q + (pg > 1 ? " — стр. " + pg + " — Поиск TerraLume" : " — Поиск TerraLume");
+            int idx = _tabs.IndexOf(tab);
+            if (idx >= 0)
+            {
+                _tabStrip.SetTabTitle(idx, tab.Title);
+                _tabStrip.SetTabFavicon(idx, CreateBrandIconBitmap());
+            }
+            if (tab == CurrentTab())
+            {
+                Text = tab.Title + " — " + AppName;
+                UpdateAddressBar(tab, true);
+                UpdateNavButtons(tab);
+            }
+
+            // При возврате кнопкой «Назад» сразу восстанавливаем ВСЕ 5 ячеек (из кэша 0 мс или свежим запросом)!
+            SearchResponse cachedWeb = SearchEngine.TryGetCachedWebResponse(q, pg);
+            Task<SearchResponse> webTaskForAi = null;
+            if (cachedWeb != null)
+                SendSideSitesPayload(tab, cachedWeb);
+            else
+            {
+                Task<SearchResponse> wt = Task.Factory.StartNew<SearchResponse>(delegate
+                {
+                    try { return SearchEngine.Search(q, pg); } catch { return new SearchResponse { Query = q, Page = pg, Results = new List<SearchResult>(), Error = "Ошибка поиска." }; }
+                });
+                webTaskForAi = wt;
+                PushSideSitesWhenReady(tab, mySeq, q, pg, wt);
+            }
+
+            ImageSearchResponse cachedImg = SearchEngine.TryGetCachedImageResponse(q, true);
+            if (cachedImg != null)
+                SendSideImagesPayload(tab, cachedImg);
+            else
+            {
+                Task<ImageSearchResponse> it = Task.Factory.StartNew<ImageSearchResponse>(delegate
+                {
+                    try { return SearchEngine.SearchImages(q, true); } catch { return null; }
+                });
+                PushSideImagesWhenReady(tab, mySeq, it);
+            }
+
+            VideoSearchResponse cachedVid = SearchEngine.TryGetCachedVideoResponse(q);
+            if (cachedVid != null)
+                SendSideVideosPayload(tab, cachedVid);
+            else
+            {
+                Task<VideoSearchResponse> vt = Task.Factory.StartNew<VideoSearchResponse>(delegate
+                {
+                    try { return SearchEngine.SearchVideos(q); } catch { return null; }
+                });
+                PushSideVideosWhenReady(tab, mySeq, vt);
+            }
+
+            ShopSearchResponse cachedShop = SearchEngine.TryGetCachedShopResponse(q);
+            if (cachedShop != null)
+                SendSideShopPayload(tab, cachedShop);
+            else
+            {
+                Task<ShopSearchResponse> st = Task.Factory.StartNew<ShopSearchResponse>(delegate
+                {
+                    try { return SearchEngine.SearchShopping(q); } catch { return null; }
+                });
+                PushSideShopWhenReady(tab, mySeq, st);
+            }
+
+            if (pg == 1)
+            {
+                AiOverviewResponse cachedAi = SearchEngine.TryGetCachedAiOverview(q);
+                if (cachedAi != null)
+                    SendSideAiPayload(tab, cachedAi);
+                else
+                {
+                    SearchResponse seedWeb = cachedWeb;
+                    Task<SearchResponse> aiWt = webTaskForAi;
+                    Task<AiOverviewResponse> at = Task.Factory.StartNew<AiOverviewResponse>(delegate
+                    {
+                        try
+                        {
+                            SearchResponse wr = seedWeb;
+                            if (wr == null && aiWt != null)
+                                try { wr = aiWt.Result; } catch { }
+                            return SearchEngine.BuildAiOverview(q, wr);
+                        }
+                        catch { return null; }
+                    });
+                    PushSideAiWhenReady(tab, mySeq, at);
+                }
+            }
+            return true;
+        }
+
+        private void OnWebMessage(BrowserTab sourceTab, string rawJson)
+        {
+            if (sourceTab == null || string.IsNullOrEmpty(rawJson))
+                return;
+
+            try
+            {
+                System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+                Dictionary<string, object> msg = js.DeserializeObject(rawJson) as Dictionary<string, object>;
+                if (msg == null) return;
+                object actObj;
+                string action = msg.TryGetValue("action", out actObj) ? Convert.ToString(actObj) : "";
+
+                if (action == "remove_recent")
+                {
+                    if (!sourceTab.LogicalUrl.Equals(NewTabUrl, StringComparison.OrdinalIgnoreCase))
+                        return;
+                    object oTarget;
+                    string tgt = msg.TryGetValue("target", out oTarget) ? Convert.ToString(oTarget) : "";
+                    if (!string.IsNullOrEmpty(tgt))
+                        HistoryStore.RemoveByTarget(tgt);
+                    return;
+                }
+
+                if (action == "remove_history")
+                {
+                    if (!sourceTab.LogicalUrl.StartsWith(HistoryUrl, StringComparison.OrdinalIgnoreCase))
+                        return;
+                    object oTarget;
+                    string tgt = msg.TryGetValue("target", out oTarget) ? Convert.ToString(oTarget) : "";
+                    if (!string.IsNullOrEmpty(tgt))
+                        HistoryStore.RemoveByTarget(tgt);
+                    return;
+                }
+
+                if (action == "clear_history")
+                {
+                    if (!sourceTab.LogicalUrl.StartsWith(HistoryUrl, StringComparison.OrdinalIgnoreCase))
+                        return;
+                    HistoryStore.ClearAll();
+                    return;
+                }
+
+                if (action == "suggest")
+                {
+                    if (!sourceTab.LogicalUrl.Equals(NewTabUrl, StringComparison.OrdinalIgnoreCase))
+                        return;
+                    object oQ, oSeq, oRemote;
+                    string q = msg.TryGetValue("q", out oQ) ? (Convert.ToString(oQ) ?? "").Trim() : "";
+                    int seq = msg.TryGetValue("seq", out oSeq) ? Convert.ToInt32(oSeq) : 0;
+                    bool wantRemote = msg.TryGetValue("remote", out oRemote) && Convert.ToBoolean(oRemote);
+                    _homeSuggestSeq = seq;
+                    string tabUrl = sourceTab.LogicalUrl;
+
+                    if (!wantRemote)
+                    {
+                        List<SuggestItem> instant = string.IsNullOrEmpty(q)
+                            ? HistoryStore.Match("", 8)
+                            : BuildSuggestionList(q, AutocompleteService.GetInstantCached(q));
+                        PostSuggestionsToWebView(sourceTab.View, seq, instant);
+                        return;
+                    }
+
+                    if (q.Length < 1 || (!q.Contains(" ") && HostRe.IsMatch(q)))
+                        return;
+
+                    List<string> cachedNow = AutocompleteService.GetInstantCached(q);
+                    if (cachedNow.Count > 0)
+                        PostSuggestionsToWebView(sourceTab.View, seq, BuildSuggestionList(q, cachedNow));
+
+                    Task.Factory.StartNew(delegate
+                    {
+                        List<SuggestItem> merged = null;
+                        try
+                        {
+                            List<string> remote = AutocompleteService.FetchRemoteSuggestions(q);
+                            if (remote != null && remote.Count > 0)
+                                merged = BuildSuggestionList(q, remote);
+                        }
+                        catch { }
+                        if (merged == null || _closing || IsDisposed)
+                            return;
+                        try
+                        {
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (seq != _homeSuggestSeq || _closing || sourceTab.View.IsDisposed || sourceTab.LogicalUrl != tabUrl)
+                                    return;
+                                PostSuggestionsToWebView(sourceTab.View, seq, merged);
+                            }));
+                        }
+                        catch { }
+                    });
+                    return;
+                }
+
+                // Страница поиска готова принять картинки (исключает потерю сообщения, в т.ч. после «Назад» со стороннего сайта)
+                if (action == "side_images_ready")
+                {
+                    if (!IsInternalSearchPage(sourceTab))
+                        return;
+                    object qObj;
+                    string q = msg.TryGetValue("query", out qObj) ? Convert.ToString(qObj) : "";
+                    bool restored = RestoreSearchLogicalUrlIfNeeded(sourceTab, q, 1);
+                    if (restored) return;
+                    ImageSearchResponse cached = SearchEngine.TryGetCachedImageResponse(q, true);
+                    if (cached != null && sourceTab.Ready && !sourceTab.View.IsDisposed)
+                        SendSideImagesPayload(sourceTab, cached);
+                    else if ((restored || sourceTab.ActiveSearchSeq != sourceTab.SearchSeq) && !string.IsNullOrEmpty(q))
+                    {
+                        int mySeq = sourceTab.SearchSeq;
+                        Task<ImageSearchResponse> t = Task.Factory.StartNew<ImageSearchResponse>(delegate
+                        {
+                            try { return SearchEngine.SearchImages(q, true); } catch { return null; }
+                        });
+                        PushSideImagesWhenReady(sourceTab, mySeq, t);
+                    }
+                    return;
+                }
+
+                if (action == "side_sites_ready")
+                {
+                    if (!IsInternalSearchPage(sourceTab))
+                        return;
+                    object qObj, pObj;
+                    string q = msg.TryGetValue("query", out qObj) ? Convert.ToString(qObj) : "";
+                    int pg = 1;
+                    if (msg.TryGetValue("page", out pObj) && pObj != null)
+                        int.TryParse(Convert.ToString(pObj), out pg);
+                    bool restored = RestoreSearchLogicalUrlIfNeeded(sourceTab, q, pg);
+                    if (restored) return;
+                    SearchResponse cached = SearchEngine.TryGetCachedWebResponse(q, pg);
+                    if (cached != null && sourceTab.Ready && !sourceTab.View.IsDisposed)
+                        SendSideSitesPayload(sourceTab, cached);
+                    else if ((restored || sourceTab.ActiveSearchSeq != sourceTab.SearchSeq) && !string.IsNullOrEmpty(q))
+                    {
+                        int mySeq = sourceTab.SearchSeq;
+                        Task<SearchResponse> t = Task.Factory.StartNew<SearchResponse>(delegate
+                        {
+                            try { return SearchEngine.Search(q, pg); } catch { return new SearchResponse { Query = q, Page = pg, Results = new List<SearchResult>(), Error = "Ошибка поиска." }; }
+                        });
+                        PushSideSitesWhenReady(sourceTab, mySeq, q, pg, t);
+                    }
+                    return;
+                }
+
+                if (action == "side_ai_ready")
+                {
+                    if (!IsInternalSearchPage(sourceTab))
+                        return;
+                    object qObj;
+                    string q = msg.TryGetValue("query", out qObj) ? Convert.ToString(qObj) : "";
+                    bool restored = RestoreSearchLogicalUrlIfNeeded(sourceTab, q, 1);
+                    if (restored) return;
+                    AiOverviewResponse cached = SearchEngine.TryGetCachedAiOverview(q);
+                    if (cached != null && sourceTab.Ready && !sourceTab.View.IsDisposed)
+                        SendSideAiPayload(sourceTab, cached);
+                    else if ((restored || sourceTab.ActiveSearchSeq != sourceTab.SearchSeq) && !string.IsNullOrEmpty(q))
+                    {
+                        int mySeq = sourceTab.SearchSeq;
+                        Task<AiOverviewResponse> t = Task.Factory.StartNew<AiOverviewResponse>(delegate
+                        {
+                            try { return SearchEngine.BuildAiOverview(q, SearchEngine.TryGetCachedWebResponse(q, 1)); } catch { return null; }
+                        });
+                        PushSideAiWhenReady(sourceTab, mySeq, t);
+                    }
+                    return;
+                }
+
+                if (action == "side_shop_ready")
+                {
+                    if (!IsInternalSearchPage(sourceTab))
+                        return;
+                    object qObj;
+                    string q = msg.TryGetValue("query", out qObj) ? Convert.ToString(qObj) : "";
+                    bool restored = RestoreSearchLogicalUrlIfNeeded(sourceTab, q, 1);
+                    if (restored) return;
+                    ShopSearchResponse cached = SearchEngine.TryGetCachedShopResponse(q);
+                    if (cached != null && sourceTab.Ready && !sourceTab.View.IsDisposed)
+                        SendSideShopPayload(sourceTab, cached);
+                    else if ((restored || sourceTab.ActiveSearchSeq != sourceTab.SearchSeq) && !string.IsNullOrEmpty(q))
+                    {
+                        int mySeq = sourceTab.SearchSeq;
+                        Task<ShopSearchResponse> t = Task.Factory.StartNew<ShopSearchResponse>(delegate
+                        {
+                            try { return SearchEngine.SearchShopping(q); } catch { return null; }
+                        });
+                        PushSideShopWhenReady(sourceTab, mySeq, t);
+                    }
+                    return;
+                }
+
+                if (action == "side_videos_ready")
+                {
+                    if (!IsInternalSearchPage(sourceTab))
+                        return;
+                    object qObj;
+                    string q = msg.TryGetValue("query", out qObj) ? Convert.ToString(qObj) : "";
+                    bool restored = RestoreSearchLogicalUrlIfNeeded(sourceTab, q, 1);
+                    if (restored) return;
+                    VideoSearchResponse cached = SearchEngine.TryGetCachedVideoResponse(q);
+                    if (cached != null && sourceTab.Ready && !sourceTab.View.IsDisposed)
+                        SendSideVideosPayload(sourceTab, cached);
+                    else if ((restored || sourceTab.ActiveSearchSeq != sourceTab.SearchSeq) && !string.IsNullOrEmpty(q))
+                    {
+                        int mySeq = sourceTab.SearchSeq;
+                        Task<VideoSearchResponse> t = Task.Factory.StartNew<VideoSearchResponse>(delegate
+                        {
+                            try { return SearchEngine.SearchVideos(q); } catch { return null; }
+                        });
+                        PushSideVideosWhenReady(sourceTab, mySeq, t);
+                    }
+                    return;
+                }
+
+                // Бесконечная подгрузка всех картинок (разрешена только со страницы terralume://search)
+                if (action == "more_images")
+                {
+                    if (!IsInternalSearchPage(sourceTab))
+                        return;
+                    object qObj, vqdObj, nextObj;
+                    string q = msg.TryGetValue("query", out qObj) ? Convert.ToString(qObj) : "";
+                    string vqd = msg.TryGetValue("vqd", out vqdObj) ? Convert.ToString(vqdObj) : "";
+                    string next = msg.TryGetValue("next", out nextObj) ? Convert.ToString(nextObj) : "";
+                    string tabUrl = sourceTab.LogicalUrl;
+                    Task.Factory.StartNew(delegate
+                    {
+                        ImageSearchResponse more = SearchEngine.SearchMoreImages(q, vqd, next);
+                        string cardsJson = SearchEngine.BuildImageCardsJson(more.Results);
+                        string nextJson = new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(more.NextPath ?? "");
+                        if (_closing || IsDisposed) return;
+                        try
+                        {
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (_closing || sourceTab.View.IsDisposed || sourceTab.LogicalUrl != tabUrl)
+                                    return;
+                                sourceTab.View.CoreWebView2.ExecuteScriptAsync(
+                                    "if(window.tlAppendImages)window.tlAppendImages(" + cardsJson + "," + nextJson + ");");
+                            }));
+                        }
+                        catch { }
+                    });
+                    return;
+                }
+
+                if (action == "save_jpg")
+                {
+                    object uObj, tObj;
+                    string u = msg.TryGetValue("url", out uObj) ? (Convert.ToString(uObj) ?? "").Trim() : "";
+                    string ttl = msg.TryGetValue("title", out tObj) ? (Convert.ToString(tObj) ?? "").Trim() : "";
+                    BeginInvoke((Action)(delegate { SaveImageAsJpg(sourceTab, u, ttl); }));
+                    return;
+                }
+                if (action == "save_jpg_converted")
+                {
+                    object tokObj, dataObj;
+                    string tok = msg.TryGetValue("token", out tokObj) ? (Convert.ToString(tokObj) ?? "") : "";
+                    string data = msg.TryGetValue("data", out dataObj) ? (Convert.ToString(dataObj) ?? "") : "";
+                    string outPath = "";
+                    lock (_pendingJpgLock)
+                    {
+                        if (!string.IsNullOrEmpty(tok) && _pendingJpgSaves.TryGetValue(tok, out outPath))
+                            _pendingJpgSaves.Remove(tok);
+                    }
+                    if (!string.IsNullOrEmpty(outPath) && data.StartsWith("data:image/jpeg;base64,", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            byte[] jpgBytes = Convert.FromBase64String(data.Substring(data.IndexOf(',') + 1));
+                            File.WriteAllBytes(outPath, jpgBytes);
+                            if (sourceTab != null && sourceTab.Ready && !sourceTab.View.IsDisposed)
+                                sourceTab.View.CoreWebView2.ExecuteScriptAsync("if(window.tlJpgSaved)window.tlJpgSaved(true);");
+                        }
+                        catch
+                        {
+                            if (sourceTab != null && sourceTab.Ready && !sourceTab.View.IsDisposed)
+                                sourceTab.View.CoreWebView2.ExecuteScriptAsync("if(window.tlJpgSaved)window.tlJpgSaved(false);");
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(outPath))
+                    {
+                        if (sourceTab != null && sourceTab.Ready && !sourceTab.View.IsDisposed)
+                            sourceTab.View.CoreWebView2.ExecuteScriptAsync("if(window.tlJpgSaved)window.tlJpgSaved(false);");
+                    }
+                    return;
+                }
+
+                // Переключатель 18+ ("Показать" / "Скрыть"): сохраняем мгновенно (блюр переключается в странице без перезагрузки!)
+                if (action == "set_safe")
+                {
+                    if (!sourceTab.LogicalUrl.StartsWith("terralume://search", StringComparison.OrdinalIgnoreCase))
+                        return;
+                    object valObj;
+                    if (msg.TryGetValue("value", out valObj))
+                    {
+                        _cfg.SafeSearch = Convert.ToBoolean(valObj);
+                        _cfg.Save();
+                    }
+                    return;
+                }
+
+                // Принимаем сообщения настроек только со страницы terralume://settings
+                if (!sourceTab.LogicalUrl.StartsWith(SettingsUrl, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                object secObj;
+                string sec = msg.TryGetValue("sec", out secObj) ? (Convert.ToString(secObj) ?? "custom") : "custom";
+                if (sec != "general" && sec != "custom") sec = "custom";
+                object ctabObj;
+                string ctab = msg.TryGetValue("ctab", out ctabObj) ? (Convert.ToString(ctabObj) ?? "themes") : "themes";
+
+                if (action == "check_update")
+                {
+                    AutoUpdater.CheckInBackground(this, true);
+                    return;
+                }
+                if (action == "preset")
+                {
+                    object pidObj;
+                    string pid = msg.TryGetValue("id", out pidObj) ? Convert.ToString(pidObj) : "";
+                    _cfg.ApplyPreset(pid);
+                    ApplyThemeToUI(true, "custom", ctab);
+                    return;
+                }
+                if (action == "save_user_theme")
+                {
+                    object nmObj;
+                    string nm = msg.TryGetValue("name", out nmObj) ? Convert.ToString(nmObj) : "";
+                    UserTheme created = UserThemesStore.Add(nm, _cfg);
+                    ApplyThemeToUI(true, "custom", "themes");
+                    if (created != null && sourceTab.Ready && !sourceTab.View.IsDisposed)
+                        sourceTab.View.CoreWebView2.ExecuteScriptAsync("showToast('Тема сохранена');");
+                    return;
+                }
+                if (action == "apply_user_theme")
+                {
+                    object idObj;
+                    string id = msg.TryGetValue("id", out idObj) ? Convert.ToString(idObj) : "";
+                    UserTheme ut = UserThemesStore.Find(id);
+                    if (ut != null && _cfg.ImportThemeJson(ut.DataJson))
+                        ApplyThemeToUI(true, "custom", ctab);
+                    return;
+                }
+                if (action == "delete_user_theme")
+                {
+                    object idObj;
+                    string id = msg.TryGetValue("id", out idObj) ? Convert.ToString(idObj) : "";
+                    UserThemesStore.Delete(id);
+                    ApplyThemeToUI(true, "custom", "themes");
+                    return;
+                }
+                if (action == "export_theme")
+                {
+                    try
+                    {
+                        Clipboard.SetText(_cfg.ExportThemeJson());
+                        if (sourceTab.Ready && !sourceTab.View.IsDisposed)
+                            sourceTab.View.CoreWebView2.ExecuteScriptAsync("showToast('Тема скопирована в буфер обмена');");
+                    }
+                    catch { }
+                    return;
+                }
+                if (action == "import_theme")
+                {
+                    try
+                    {
+                        string clip = Clipboard.ContainsText() ? (Clipboard.GetText() ?? "").Trim() : "";
+                        if (_cfg.ImportThemeJson(clip))
+                            ApplyThemeToUI(true, "custom", ctab);
+                        else if (sourceTab.Ready && !sourceTab.View.IsDisposed)
+                            sourceTab.View.CoreWebView2.ExecuteScriptAsync("showToast('В буфере нет корректной темы JSON');");
+                    }
+                    catch { }
+                    return;
+                }
+                if (action == "pick_wallpaper")
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        using (OpenFileDialog dlg = new OpenFileDialog())
+                        {
+                            dlg.Title = "Выберите обои для главной страницы";
+                            dlg.Filter = "Изображения|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif";
+                            if (dlg.ShowDialog(this) == DialogResult.OK)
+                            {
+                                if (AppSettings.SaveWallpaper(dlg.FileName))
+                                {
+                                    _cfg.HomeBgStyle = "image";
+                                    _cfg.Save();
+                                    ApplyThemeToUI(true, "custom", "bg");
+                                }
+                                else
+                                {
+                                    MessageBox.Show(this, "Не удалось загрузить файл (максимум 6 МБ).", AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                                }
+                            }
+                        }
+                    }));
+                    return;
+                }
+                if (action == "clear_wallpaper")
+                {
+                    AppSettings.ClearWallpaper();
+                    if (_cfg.HomeBgStyle == "image") _cfg.HomeBgStyle = "glow";
+                    _cfg.Save();
+                    ApplyThemeToUI(true, "custom", "bg");
+                    return;
+                }
+                if (action == "reset")
+                {
+                    _cfg.Reset();
+                    ApplyThemeToUI(true, "custom", ctab);
+                    return;
+                }
+                if (action == "set")
+                {
+                    object keyObj;
+                    object valObj;
+                    if (!msg.TryGetValue("key", out keyObj) || !msg.TryGetValue("value", out valObj))
+                        return;
+                    string key = Convert.ToString(keyObj);
+                    if (key == "theme")
+                    {
+                        string th = Convert.ToString(valObj).ToLowerInvariant();
+                        if (th == "system" || th == "light" || th == "dark") _cfg.Theme = th;
+                    }
+                    else if (key == "accent")
+                    {
+                        string ac = AppSettings.CleanHex(Convert.ToString(valObj));
+                        if (!string.IsNullOrEmpty(ac)) _cfg.Accent = ac;
+                    }
+                    else if (key == "accent2")
+                    {
+                        _cfg.Accent2 = AppSettings.CleanHex(Convert.ToString(valObj));
+                    }
+                    else if (key == "custom_bg")
+                    {
+                        _cfg.CustomBgHex = AppSettings.CleanHex(Convert.ToString(valObj));
+                    }
+                    else if (key == "address_radius")
+                    {
+                        int r = Convert.ToInt32(valObj);
+                        if (r == 4 || r == 10 || r == 18) _cfg.AddressRadius = r;
+                    }
+                    else if (key == "ui_density")
+                    {
+                        string ud = Convert.ToString(valObj).ToLowerInvariant();
+                        if (ud == "compact" || ud == "normal" || ud == "spacious") _cfg.UiDensity = ud;
+                    }
+                    else if (key == "home_bg_style")
+                    {
+                        string hb = Convert.ToString(valObj).ToLowerInvariant();
+                        if (hb == "glow" || hb == "aurora" || hb == "sunset" || hb == "mesh" || hb == "dots" || hb == "grid" || hb == "waves" || hb == "solid" || hb == "image") _cfg.HomeBgStyle = hb;
+                    }
+                    else if (key == "wallpaper_dim")
+                    {
+                        int wd = Convert.ToInt32(valObj);
+                        if (wd < 0) wd = 0; if (wd > 85) wd = 85;
+                        _cfg.WallpaperDim = wd;
+                    }
+                    else if (key == "wallpaper_blur")
+                    {
+                        int wb = Convert.ToInt32(valObj);
+                        if (wb < 0) wb = 0; if (wb > 20) wb = 20;
+                        _cfg.WallpaperBlur = wb;
+                    }
+                    else if (key == "wallpaper_fit")
+                    {
+                        string wf = Convert.ToString(valObj).ToLowerInvariant();
+                        if (wf == "cover" || wf == "contain" || wf == "tile") _cfg.WallpaperFit = wf;
+                    }
+                    else if (key == "home_bg_animate") _cfg.HomeBgAnimate = Convert.ToBoolean(valObj);
+                    else if (key == "home_vignette") _cfg.HomeVignette = Convert.ToBoolean(valObj);
+                    else if (key == "glass_cards") _cfg.GlassCards = Convert.ToBoolean(valObj);
+                    else if (key == "home_card_opacity")
+                    {
+                        int op = Convert.ToInt32(valObj);
+                        if (op < 40) op = 40; if (op > 100) op = 100;
+                        _cfg.HomeCardOpacity = op;
+                    }
+                    else if (key == "shadow_depth")
+                    {
+                        string sd = Convert.ToString(valObj).ToLowerInvariant();
+                        if (sd == "none" || sd == "soft" || sd == "deep") _cfg.ShadowDepth = sd;
+                    }
+                    else if (key == "enable_animations") _cfg.EnableAnimations = Convert.ToBoolean(valObj);
+                    else if (key == "font_family")
+                    {
+                        string ff = Convert.ToString(valObj).Trim();
+                        for (int i = 0; i < AppSettings.AllowedFonts.Length; i++)
+                            if (string.Equals(ff, AppSettings.AllowedFonts[i], StringComparison.OrdinalIgnoreCase)) _cfg.FontFamily = AppSettings.AllowedFonts[i];
+                    }
+                    else if (key == "font_scale")
+                    {
+                        int fs = Convert.ToInt32(valObj);
+                        if (fs == 90 || fs == 100 || fs == 110 || fs == 120) _cfg.FontScale = fs;
+                    }
+                    else if (key == "clock_style")
+                    {
+                        string cs = Convert.ToString(valObj).ToLowerInvariant();
+                        if (cs == "large" || cs == "compact" || cs == "seconds" || cs == "minimal" || cs == "hidden") _cfg.ClockStyle = cs;
+                    }
+                    else if (key == "clock_font")
+                    {
+                        string cf = Convert.ToString(valObj).ToLowerInvariant();
+                        if (cf == "same" || cf == "thin" || cf == "bold" || cf == "mono" || cf == "serif") _cfg.ClockFont = cf;
+                    }
+                    else if (key == "show_clock_date") _cfg.ShowClockDate = Convert.ToBoolean(valObj);
+                    else if (key == "home_clock_pos")
+                    {
+                        string cp = Convert.ToString(valObj).ToLowerInvariant();
+                        if (cp == "center" || cp == "top") _cfg.HomeClockPos = cp;
+                    }
+                    else if (key == "home_greeting") _cfg.HomeGreeting = Convert.ToBoolean(valObj);
+                    else if (key == "home_greeting_name")
+                    {
+                        string gn = (Convert.ToString(valObj) ?? "").Trim();
+                        if (gn.Length > 32) gn = gn.Substring(0, 32);
+                        _cfg.HomeGreetingName = gn;
+                    }
+                    else if (key == "home_custom_title")
+                    {
+                        string ct = (Convert.ToString(valObj) ?? "").Trim();
+                        if (ct.Length > 32) ct = ct.Substring(0, 32);
+                        _cfg.HomeCustomTitle = ct;
+                    }
+                    else if (key == "show_home_logo") _cfg.ShowHomeLogo = Convert.ToBoolean(valObj);
+                    else if (key == "home_search_placeholder")
+                    {
+                        string sp = (Convert.ToString(valObj) ?? "").Trim();
+                        if (sp.Length > 48) sp = sp.Substring(0, 48);
+                        _cfg.HomeSearchPlaceholder = sp;
+                    }
+                    else if (key == "shortcut_shape")
+                    {
+                        string ss = Convert.ToString(valObj).ToLowerInvariant();
+                        if (ss == "rounded" || ss == "circle" || ss == "square" || ss == "pill") _cfg.ShortcutShape = ss;
+                    }
+                    else if (key == "shortcut_size")
+                    {
+                        string sz = Convert.ToString(valObj).ToLowerInvariant();
+                        if (sz == "sm" || sz == "md" || sz == "lg") _cfg.ShortcutSize = sz;
+                    }
+                    else if (key == "shortcut_labels") _cfg.ShortcutLabels = Convert.ToBoolean(valObj);
+                    else if (key == "show_home_player") _cfg.ShowHomePlayer = Convert.ToBoolean(valObj);
+                    else if (key == "home_player_pos")
+                    {
+                        string pp = Convert.ToString(valObj).ToLowerInvariant();
+                        if (pp == "bottom" || pp == "bottom-right" || pp == "top-left") _cfg.HomePlayerPos = pp;
+                    }
+                    else if (key == "show_home_shortcuts") _cfg.ShowHomeShortcuts = Convert.ToBoolean(valObj);
+                    else if (key == "show_home_chats") _cfg.ShowHomeChats = Convert.ToBoolean(valObj);
+                    else if (key == "show_ai_overview") _cfg.ShowAiOverview = Convert.ToBoolean(valObj);
+                    else if (key == "show_pinned_bar") _cfg.ShowPinnedBar = Convert.ToBoolean(valObj);
+                    else if (key == "show_ai_rail") _cfg.ShowAiRail = Convert.ToBoolean(valObj);
+                    else if (key == "show_newtab_logo") _cfg.ShowNewTabLogo = Convert.ToBoolean(valObj);
+                    else if (key == "show_tab_favicons") _cfg.ShowTabFavicons = Convert.ToBoolean(valObj);
+                    else if (key == "search_cell_mode") _cfg.SearchCellMode = Convert.ToBoolean(valObj);
+                    else if (key == "allow_new_tabs")
+                    {
+                        _cfg.AllowNewTabs = Convert.ToBoolean(valObj);
+                        _cfg.Save();
+                        _tabStrip.SetShowNewTabButton(_cfg.AllowNewTabs);
+                        return;
+                    }
+                    _cfg.Save();
+                    ApplyThemeToUI(true, sec, ctab);
+                }
+            }
+            catch { }
+        }
+
+        private static ImageCodecInfo GetJpegCodec()
+        {
+            ImageCodecInfo[] codecs = ImageCodecInfo.GetImageEncoders();
+            for (int i = 0; i < codecs.Length; i++)
+                if (codecs[i].FormatID == ImageFormat.Jpeg.Guid) return codecs[i];
+            return null;
+        }
+
+        private static bool SaveBytesAsJpgGdi(byte[] rawBytes, string outPath)
+        {
+            if (rawBytes == null || rawBytes.Length == 0) return false;
+            try
+            {
+                using (MemoryStream ms = new MemoryStream(rawBytes))
+                using (Image src = Image.FromStream(ms))
+                using (Bitmap dst = new Bitmap(src.Width, src.Height, PixelFormat.Format24bppRgb))
+                {
+                    using (Graphics g = Graphics.FromImage(dst))
+                    {
+                        g.Clear(Color.White);
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(src, 0, 0, src.Width, src.Height);
+                    }
+                    ImageCodecInfo jpg = GetJpegCodec();
+                    if (jpg != null)
+                    {
+                        using (EncoderParameters ep = new EncoderParameters(1))
+                        {
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 93L);
+                            dst.Save(outPath, jpg, ep);
+                        }
+                    }
+                    else
+                    {
+                        dst.Save(outPath, ImageFormat.Jpeg);
+                    }
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string SuggestJpgFileName(string url, string title)
+        {
+            string baseName = (title ?? "").Trim();
+            if (baseName.Length == 0 && !string.IsNullOrEmpty(url) && !url.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    Uri u = new Uri(url);
+                    baseName = Path.GetFileNameWithoutExtension(u.AbsolutePath ?? "");
+                }
+                catch { }
+            }
+            if (string.IsNullOrEmpty(baseName)) baseName = "image";
+            char[] inv = Path.GetInvalidFileNameChars();
+            for (int i = 0; i < inv.Length; i++) baseName = baseName.Replace(inv[i], '_');
+            baseName = baseName.Trim(' ', '.', '_');
+            if (baseName.Length == 0) baseName = "image";
+            if (baseName.Length > 60) baseName = baseName.Substring(0, 60).Trim();
+            return baseName + ".jpg";
+        }
+
+        private static string GuessImageMime(byte[] bytes, string url, string contentType)
+        {
+            if (bytes != null && bytes.Length >= 12)
+            {
+                if (bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+                    bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50)
+                    return "image/webp";
+                if (bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+                    return "image/png";
+                if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+                    return "image/jpeg";
+                if (bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46)
+                    return "image/gif";
+                if (bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70)
+                    return "image/avif";
+            }
+            if (!string.IsNullOrEmpty(contentType) && contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+                return contentType.Split(';')[0].Trim();
+            if (!string.IsNullOrEmpty(url))
+            {
+                string lu = url.ToLowerInvariant();
+                if (lu.Contains(".webp")) return "image/webp";
+                if (lu.Contains(".png")) return "image/png";
+                if (lu.Contains(".avif")) return "image/avif";
+            }
+            return "image/jpeg";
+        }
+
+        private void SaveImageAsJpg(BrowserTab tab, string url, string title)
+        {
+            if (string.IsNullOrEmpty(url)) return;
+            bool isData = url.StartsWith("data:image/", StringComparison.OrdinalIgnoreCase);
+            bool isHttp = url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+            if (!isData && !isHttp) return;
+
+            string outPath = "";
+            using (SaveFileDialog dlg = new SaveFileDialog())
+            {
+                dlg.Title = "Сохранить фото как JPG";
+                dlg.Filter = "JPEG изображение (*.jpg)|*.jpg";
+                dlg.DefaultExt = "jpg";
+                dlg.AddExtension = true;
+                dlg.FileName = SuggestJpgFileName(url, title);
+                try { dlg.InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures); } catch { }
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                outPath = dlg.FileName;
+                if (!outPath.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) && !outPath.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase))
+                    outPath += ".jpg";
+            }
+
+            Task.Factory.StartNew(delegate
+            {
+                byte[] rawBytes = null;
+                string mime = "image/jpeg";
+                try
+                {
+                    if (isData)
+                    {
+                        int comma = url.IndexOf(',');
+                        if (comma > 0)
+                        {
+                            string hdr = url.Substring(5, comma - 5);
+                            int semi = hdr.IndexOf(';');
+                            mime = semi > 0 ? hdr.Substring(0, semi) : hdr;
+                            rawBytes = Convert.FromBase64String(url.Substring(comma + 1));
+                        }
+                    }
+                    else
+                    {
+                        HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                        req.Timeout = 15000;
+                        req.ReadWriteTimeout = 15000;
+                        req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+                        req.Accept = "image/*,*/*;q=0.8";
+                        if (_proxyBridge != null && _proxyBridge.Enabled)
+                            req.Proxy = new WebProxy("127.0.0.1", _proxyBridge.Port);
+                        using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                        using (Stream st = resp.GetResponseStream())
+                        using (MemoryStream ms = new MemoryStream())
+                        {
+                            st.CopyTo(ms);
+                            rawBytes = ms.ToArray();
+                            mime = GuessImageMime(rawBytes, url, resp.ContentType);
+                        }
+                    }
+                }
+                catch { }
+
+                if (rawBytes == null || rawBytes.Length == 0)
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (tab != null && tab.Ready && !tab.View.IsDisposed)
+                            tab.View.CoreWebView2.ExecuteScriptAsync("if(window.tlJpgSaved)window.tlJpgSaved(false);");
+                        else
+                            MessageBox.Show(this, "Не удалось скачать изображение.", AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }));
+                    return;
+                }
+
+                // Быстрый путь: нативный GDI+ (PNG/JPG/BMP/GIF)
+                if (SaveBytesAsJpgGdi(rawBytes, outPath))
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (tab != null && tab.Ready && !tab.View.IsDisposed)
+                            tab.View.CoreWebView2.ExecuteScriptAsync("if(window.tlJpgSaved)window.tlJpgSaved(true);");
+                    }));
+                    return;
+                }
+
+                // Универсальный путь через Chromium <canvas>: WebP / AVIF / любые современные форматы → JPG без CORS!
+                string token = Guid.NewGuid().ToString("N");
+                string dataUri = "data:" + mime + ";base64," + Convert.ToBase64String(rawBytes);
+                lock (_pendingJpgLock) { _pendingJpgSaves[token] = outPath; }
+                string js = "(function(){var im=new Image();im.onload=function(){try{var c=document.createElement('canvas');c.width=im.naturalWidth||im.width;c.height=im.naturalHeight||im.height;var ctx=c.getContext('2d');ctx.fillStyle='#FFFFFF';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(im,0,0);window.chrome.webview.postMessage(JSON.stringify({action:'save_jpg_converted',token:'" + token + "',data:c.toDataURL('image/jpeg',0.93)}));}catch(e){window.chrome.webview.postMessage(JSON.stringify({action:'save_jpg_converted',token:'" + token + "',data:''}));}};im.onerror=function(){window.chrome.webview.postMessage(JSON.stringify({action:'save_jpg_converted',token:'" + token + "',data:''}));};im.src='" + dataUri + "';})();";
+                BeginInvoke((Action)(delegate
+                {
+                    if (tab != null && tab.Ready && !tab.View.IsDisposed)
+                        tab.View.CoreWebView2.ExecuteScriptAsync(js);
+                    else
+                    {
+                        lock (_pendingJpgLock) { _pendingJpgSaves.Remove(token); }
+                    }
+                }));
+            });
+        }
+
+        private void ReloadSettingsVpnTab(BrowserTab t)
+        {
+            if (t == null || t.View.IsDisposed || !t.Ready) return;
+            t.View.CoreWebView2.NavigateToString(SearchEngine.RenderSettingsHtml(_cfg).Replace("if(location.hash==='#vpn')showSec('vpn');", "showSec('vpn');"));
+        }
+
+        private static void PostVpnSettingsMsg(BrowserTab t, string text)
+        {
+            if (t == null || t.View.IsDisposed || !t.Ready) return;
+            try
+            {
+                Dictionary<string, string> d = new Dictionary<string, string>();
+                d["type"] = "vpn_msg";
+                d["text"] = text ?? "";
+                t.View.CoreWebView2.PostWebMessageAsJson(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(d));
+            }
+            catch { }
+        }
+
+        private void UpdateNavButtons(BrowserTab tab)
+        {
+            bool ready = tab != null && tab.Ready && tab.View.CoreWebView2 != null;
+            _backBtn.Enabled = ready && (tab.BackStack.Count > 0 || tab.View.CoreWebView2.CanGoBack);
+            _fwdBtn.Enabled = ready && (tab.ForwardStack.Count > 0 || tab.View.CoreWebView2.CanGoForward);
+        }
+
+        private void OpenFileInBrowser()
+        {
+            using (OpenFileDialog dlg = new OpenFileDialog())
+            {
+                dlg.Title = "Открыть файл в " + AppName;
+                dlg.Multiselect = true;
+                dlg.Filter = "Все поддерживаемые|*.html;*.htm;*.xhtml;*.svg;*.pdf;*.txt;*.md;*.json;*.xml;*.css;*.js;*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.ico;*.mp4;*.webm;*.mp3;*.wav;*.ogg"
+                    + "|Веб-страницы|*.html;*.htm;*.xhtml;*.svg"
+                    + "|Изображения|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.ico"
+                    + "|Документы|*.pdf;*.txt;*.md;*.json;*.xml"
+                    + "|Видео и аудио|*.mp4;*.webm;*.mp3;*.wav;*.ogg"
+                    + "|Все файлы|*.*";
+                if (dlg.ShowDialog(this) == DialogResult.OK && dlg.FileNames != null && dlg.FileNames.Length > 0)
+                    OpenLocalPaths(dlg.FileNames);
+            }
+        }
+
+        private void OpenLocalPaths(string[] paths)
+        {
+            if (paths == null || paths.Length == 0 || _showingWelcome) return;
+            for (int i = 0; i < paths.Length; i++)
+            {
+                string fileUri = LocalPathToFileUri(paths[i]);
+                if (!string.IsNullOrEmpty(fileUri))
+                    AddTab(fileUri, i == paths.Length - 1);
+            }
+        }
+
+        private static string LocalPathToFileUri(string rawPath)
+        {
+            string p = (rawPath ?? "").Trim();
+            if (p.Length >= 2 && ((p[0] == '"' && p[p.Length - 1] == '"') || (p[0] == '\'' && p[p.Length - 1] == '\'')))
+                p = p.Substring(1, p.Length - 2).Trim();
+            if (p.Length == 0) return "";
+            if (p.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+                return p;
+            try
+            {
+                bool looksLocal = (p.Length >= 3 && char.IsLetter(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/'))
+                    || p.StartsWith("\\\\");
+                if (looksLocal || File.Exists(p) || Directory.Exists(p))
+                {
+                    string full = Path.GetFullPath(p);
+                    return new Uri(full).AbsoluteUri;
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static string ParseInput(string text)
+        {
+            string raw = (text ?? "").Trim();
+            if (raw.Length == 0)
+                return "";
+            string fileUri = LocalPathToFileUri(raw);
+            if (!string.IsNullOrEmpty(fileUri))
+                return fileUri;
+            if (Regex.IsMatch(raw, @"^(?:https?|file|ftp|terralume)://", RegexOptions.IgnoreCase))
+                return raw;
+            if (!raw.Contains(" ") && HostRe.IsMatch(raw))
+            {
+                if (raw.StartsWith("localhost", StringComparison.OrdinalIgnoreCase) || raw.StartsWith("127.") || raw.StartsWith("192.168."))
+                    return "http://" + raw;
+                return "https://" + raw;
+            }
+            return "terralume://search?q=" + Uri.EscapeDataString(raw);
+        }
+
+        private static string ExtractQueryParam(string query, string name)
+        {
+            if (string.IsNullOrEmpty(query))
+                return "";
+            string[] parts = query.TrimStart('?').Split('&');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                int eq = parts[i].IndexOf('=');
+                if (eq > 0 && string.Equals(parts[i].Substring(0, eq), name, StringComparison.OrdinalIgnoreCase))
+                {
+                    string val = parts[i].Substring(eq + 1).Replace('+', ' ');
+                    return Uri.UnescapeDataString(val);
+                }
+            }
+            return "";
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (_showingWelcome)
+                return base.ProcessCmdKey(ref msg, keyData);
+            if (keyData == Keys.F11)
+            {
+                ToggleFullscreen();
+                return true;
+            }
+            if (keyData == Keys.Escape)
+            {
+                if (_suggestPopup.IsPopupVisible)
+                {
+                    DismissSuggestions();
+                    _userEditingAddress = false;
+                    UpdateAddressBar(CurrentTab(), true);
+                    return true;
+                }
+                if (!_showingHome)
+                {
+                    ShowHome();
+                    return true;
+                }
+                if (_isFullscreen)
+                {
+                    SetFullscreen(false);
+                    return true;
+                }
+                return true;
+            }
+            if (keyData == (Keys.Control | Keys.O)) { OpenFileInBrowser(); return true; }
+            if (keyData == (Keys.Control | Keys.T) && _cfg.AllowNewTabs) { AddTab(NewTabUrl, true); return true; }
+            if (keyData == (Keys.Control | Keys.W)) { CloseTab(_tabStrip.SelectedIndex); return true; }
+            if (keyData == (Keys.Control | Keys.L) || keyData == (Keys.Alt | Keys.D))
+            {
+                if (_showingHome)
+                {
+                    if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+                        _homeView.CoreWebView2.ExecuteScriptAsync("var q=document.getElementById('hq');if(q){q.focus();q.select();}");
+                    return true;
+                }
+                _addressBar.Focus();
+                _addressBar.SelectAll();
+                ShowHistoryDropdown();
+                return true;
+            }
+            if (keyData == (Keys.Control | Keys.R) || keyData == Keys.F5)
+            {
+                if (_showingHome) { RefreshHomeContent(); return true; }
+                ReloadTab(CurrentTab());
+                return true;
+            }
+            if (keyData == (Keys.Alt | Keys.Left)) { GoBackTab(CurrentTab()); return true; }
+            if (keyData == (Keys.Alt | Keys.Right)) { GoForwardTab(CurrentTab()); return true; }
+            if (keyData == (Keys.Control | Keys.Tab) && _tabs.Count > 1) { SelectTab((_tabStrip.SelectedIndex + 1) % _tabs.Count); return true; }
+            if (keyData == (Keys.Control | Keys.Shift | Keys.Tab) && _tabs.Count > 1) { SelectTab((_tabStrip.SelectedIndex - 1 + _tabs.Count) % _tabs.Count); return true; }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+    }
+
+    internal sealed class GoogleSignInWindow : Form
+    {
+        private const string AccountChooserUrl = "https://accounts.google.com/AccountChooser?hl=ru&continue=https%3A%2F%2Fmyaccount.google.com%2F";
+        private const string AddSessionUrl = "https://accounts.google.com/AddSession?hl=ru&continue=https%3A%2F%2Fmyaccount.google.com%2F";
+        private readonly string _startUrl;
+        private readonly CoreWebView2Environment _env;
+        private readonly AppSettings _cfg;
+        private readonly WebView2 _view;
+        private readonly Label _urlLabel;
+        private readonly Button _backBtn;
+        private readonly Button _reloadBtn;
+        private bool _completed;
+        private bool _finishing;
+
+        public UserProfile ResultProfile { get; private set; }
+
+        public GoogleSignInWindow(CoreWebView2Environment env, AppSettings cfg)
+            : this(env, cfg, false)
+        {
+        }
+
+        public GoogleSignInWindow(CoreWebView2Environment env, AppSettings cfg, bool addNew)
+        {
+            _env = env;
+            _cfg = cfg;
+            _startUrl = addNew ? AddSessionUrl : AccountChooserUrl;
+
+            bool dark = _cfg != null && _cfg.IsDark;
+            Color barBg = dark ? Color.FromArgb(41, 42, 45) : Color.FromArgb(248, 249, 250);
+            Color fg = dark ? Color.FromArgb(232, 234, 237) : Color.FromArgb(32, 33, 36);
+            Color line = dark ? Color.FromArgb(60, 64, 67) : Color.FromArgb(229, 231, 235);
+            Color pillBg = dark ? Color.FromArgb(32, 33, 36) : Color.FromArgb(241, 243, 244);
+
+            Text = "Вход в аккаунт Google — TerraLume";
+            Size = new Size(560, 720);
+            MinimumSize = new Size(440, 520);
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = dark ? Color.FromArgb(28, 29, 32) : Color.White;
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+
+            Panel top = new Panel();
+            top.Dock = DockStyle.Top;
+            top.Height = 46;
+            top.BackColor = barBg;
+            top.Paint += delegate (object s, PaintEventArgs e)
+            {
+                using (Pen p = new Pen(line, 1))
+                    e.Graphics.DrawLine(p, 0, top.Height - 1, top.Width, top.Height - 1);
+            };
+
+            _backBtn = MakeBarBtn("←", fg, barBg);
+            _backBtn.Location = new Point(8, 8);
+            _backBtn.Click += delegate { if (_view.CoreWebView2 != null && _view.CoreWebView2.CanGoBack) _view.CoreWebView2.GoBack(); };
+
+            _reloadBtn = MakeBarBtn("↻", fg, barBg);
+            _reloadBtn.Location = new Point(40, 8);
+            _reloadBtn.Click += delegate { if (_view.CoreWebView2 != null) _view.CoreWebView2.Reload(); };
+
+            Panel urlPill = new Panel();
+            urlPill.BackColor = pillBg;
+            urlPill.Location = new Point(78, 9);
+            urlPill.Size = new Size(top.Width - 88, 28);
+            urlPill.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+
+            _urlLabel = new Label();
+            _urlLabel.Dock = DockStyle.Fill;
+            _urlLabel.UseMnemonic = false;
+            _urlLabel.TextAlign = ContentAlignment.MiddleLeft;
+            _urlLabel.Padding = new Padding(8, 0, 8, 0);
+            _urlLabel.Font = new Font("Segoe UI", 8.8f);
+            _urlLabel.ForeColor = dark ? Color.FromArgb(154, 160, 166) : Color.FromArgb(95, 99, 104);
+            _urlLabel.AutoEllipsis = true;
+            _urlLabel.Text = "🔒 " + _startUrl;
+            urlPill.Controls.Add(_urlLabel);
+
+            top.Controls.Add(_backBtn);
+            top.Controls.Add(_reloadBtn);
+            top.Controls.Add(urlPill);
+
+            _view = new WebView2();
+            _view.Dock = DockStyle.Fill;
+            _view.DefaultBackgroundColor = dark ? Color.FromArgb(28, 29, 32) : Color.White;
+
+            Controls.Add(_view);
+            Controls.Add(top);
+
+            Shown += async delegate { await InitAsync(); };
+            FormClosing += delegate { _completed = true; };
+        }
+
+        private static Button MakeBarBtn(string text, Color fg, Color bg)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.Size = new Size(30, 30);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 0;
+            b.BackColor = bg;
+            b.ForeColor = fg;
+            b.Font = new Font("Segoe UI", 11f);
+            b.Cursor = Cursors.Hand;
+            return b;
+        }
+
+        private async Task InitAsync()
+        {
+            try
+            {
+                await _view.EnsureCoreWebView2Async(_env);
+                if (IsDisposed || _completed) return;
+
+                CoreWebView2 core = _view.CoreWebView2;
+                core.Profile.PreferredColorScheme = (_cfg != null && _cfg.IsDark)
+                    ? CoreWebView2PreferredColorScheme.Dark
+                    : CoreWebView2PreferredColorScheme.Light;
+                core.Settings.AreDefaultContextMenusEnabled = true;
+                core.Settings.AreDevToolsEnabled = false;
+                core.Settings.IsStatusBarEnabled = false;
+
+                core.SourceChanged += delegate
+                {
+                    UpdateUrlBar(core.Source);
+                };
+
+                core.NavigationCompleted += async delegate (object s, CoreWebView2NavigationCompletedEventArgs args)
+                {
+                    if (_completed || _finishing || IsDisposed) return;
+                    string url = core.Source ?? "";
+                    UpdateUrlBar(url);
+                    if (!args.IsSuccess && args.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+                    {
+                        _urlLabel.Text = "⚠ Ошибка загрузки (" + args.WebErrorStatus + ")";
+                        return;
+                    }
+                    if (IsSignedInDestination(url))
+                    {
+                        await Task.Delay(900);
+                        if (_completed || _finishing || IsDisposed) return;
+                        await FinishAndExtractAsync();
+                    }
+                };
+
+                core.Navigate(_startUrl);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "Не удалось открыть окно входа Google:\n" + ex.Message, "TerraLume", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Close();
+            }
+        }
+
+        private void UpdateUrlBar(string url)
+        {
+            if (IsDisposed) return;
+            Uri uri;
+            if (Uri.TryCreate(url, UriKind.Absolute, out uri))
+            {
+                string lockMark = uri.Scheme == "https" ? "🔒 " : "⚠ ";
+                _urlLabel.Text = lockMark + url;
+            }
+            else
+            {
+                _urlLabel.Text = url ?? "";
+            }
+        }
+
+        private static bool IsSignedInDestination(string url)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+            string host = (uri.Host ?? "").ToLowerInvariant();
+            if (host == "myaccount.google.com") return true;
+            return false;
+        }
+
+        private async Task FinishAndExtractAsync()
+        {
+            if (_finishing || _completed || IsDisposed) return;
+            _finishing = true;
+
+            string name = "Аккаунт Google";
+            string email = "";
+            string avatarUrl = "";
+
+            try
+            {
+                if (_view.CoreWebView2 != null)
+                {
+                    string script = @"(function(){
+                        var res = { name:'', email:'', avatar:'' };
+                        var imgs = document.querySelectorAll('img[src*=""googleusercontent.com""]');
+                        for (var i = 0; i < imgs.length; i++) {
+                            var im = imgs[i];
+                            if (im.src && (im.naturalWidth >= 24 || im.width >= 24)) {
+                                if (!res.avatar) res.avatar = im.src;
+                            }
+                        }
+                        var els = document.querySelectorAll('[aria-label*=""@""], a[aria-label*=""Google""]');
+                        for (var j = 0; j < els.length; j++) {
+                            var al = els[j].getAttribute('aria-label') || '';
+                            var m = al.match(/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/);
+                            if (m && !res.email) {
+                                res.email = m[0];
+                                var nm = al.replace(/^[^:]+:\s*/, '').replace(/\([^)]*\)\s*$/, '').trim();
+                                if (nm && nm.indexOf('@') < 0) res.name = nm;
+                            }
+                        }
+                        if (!res.email) {
+                            var bodyTxt = (document.body ? document.body.innerText : '') || '';
+                            var em = bodyTxt.match(/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/);
+                            if (em) res.email = em[0];
+                        }
+                        return JSON.stringify(res);
+                    })();";
+
+                    string raw = await _view.CoreWebView2.ExecuteScriptAsync(script);
+                    System.Web.Script.Serialization.JavaScriptSerializer js = new System.Web.Script.Serialization.JavaScriptSerializer();
+                    string inner = js.DeserializeObject(raw) as string;
+                    if (!string.IsNullOrEmpty(inner))
+                    {
+                        Dictionary<string, object> d = js.DeserializeObject(inner) as Dictionary<string, object>;
+                        if (d != null)
+                        {
+                            object oN, oE, oA;
+                            if (d.TryGetValue("name", out oN) && !string.IsNullOrEmpty(Convert.ToString(oN)))
+                                name = Convert.ToString(oN).Trim();
+                            if (d.TryGetValue("email", out oE) && !string.IsNullOrEmpty(Convert.ToString(oE)))
+                                email = Convert.ToString(oE).Trim();
+                            if (d.TryGetValue("avatar", out oA) && !string.IsNullOrEmpty(Convert.ToString(oA)))
+                                avatarUrl = Convert.ToString(oA).Trim();
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            string localAvatar = "";
+            if (!string.IsNullOrEmpty(avatarUrl))
+            {
+                localAvatar = await Task.Factory.StartNew(delegate { return AuthService.DownloadAvatarFromUrl(avatarUrl); });
+            }
+
+            if (string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(email))
+                name = email.Split('@')[0];
+
+            ResultProfile = new UserProfile
+            {
+                Name = name,
+                Email = email,
+                AvatarUrl = avatarUrl,
+                AvatarLocalPath = localAvatar,
+                Provider = "google"
+            };
+            _completed = true;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+    }
+
+    internal sealed class ProfilePopover : Form
+    {
+        public event Action<UserProfile> SwitchAccountRequested;
+        public event Action GoogleChooserRequested;
+        public event Action AddAccountRequested;
+        public event Action AccountSettingsRequested;
+        public event Action PickAvatarRequested;
+        public event Action SignOutRequested;
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWCP_ROUND = 2;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOZORDER = 0x0004;
+
+        private const int PopW = 304;
+        private const int CardRadius = 18;
+        private const int ItemRadius = 11;
+        private const int PadX = 10;
+        private const int HeaderH = 88;
+        private const int AccountRowH = 48;
+        private const int ActionRowH = 38;
+        private const int DividerH = 11;
+        private const int PadBottom = 10;
+        private const int AnimTicks = 9;
+
+        private sealed class PopItem
+        {
+            public string Kind; // "account" | "google_switch" | "add" | "avatar" | "signout"
+            public string Title;
+            public string Sub;
+            public UserProfile Account;
+            public Rectangle Bounds;
+            public Bitmap AvatarBmp;
+        }
+
+        private UserProfile _profile;
+        private Bitmap _headerAvatar;
+        private readonly List<PopItem> _items = new List<PopItem>();
+        private readonly List<int> _dividersY = new List<int>();
+        private Rectangle _headerCardRect;
+        private int _hoverIdx = -1;
+        private bool _dark = true;
+        private Color _accent = Color.FromArgb(124, 58, 237);
+        private bool _isOpen;
+        private DateTime _lastHideUtc = DateTime.MinValue;
+        private readonly Timer _animTimer;
+        private int _animTick;
+        private int _targetX;
+        private int _targetY;
+
+        public ProfilePopover()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = false;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            KeyPreview = true;
+            _animTimer = new Timer();
+            _animTimer.Interval = 14;
+            _animTimer.Tick += OnAnimTick;
+
+            Deactivate += delegate
+            {
+                if (_isOpen)
+                    HideImmediate();
+            };
+            KeyDown += delegate (object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape)
+                {
+                    e.Handled = true;
+                    HideImmediate();
+                }
+            };
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x20000; // CS_DROPSHADOW
+                cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW
+                return cp;
+            }
+        }
+
+        public void ApplyTheme(bool dark, Color accent)
+        {
+            _dark = dark;
+            _accent = accent;
+            BackColor = dark ? Color.FromArgb(32, 33, 38) : Color.White;
+            if (_isOpen) Invalidate();
+        }
+
+        public void HideImmediate()
+        {
+            _animTimer.Stop();
+            if (_isOpen)
+            {
+                _isOpen = false;
+                _lastHideUtc = DateTime.UtcNow;
+                Visible = false;
+                Opacity = 1.0;
+            }
+        }
+
+        public void ToggleFromAnchor(Control anchor, Form owner, UserProfile profile, List<UserProfile> others, bool dark, Color accent)
+        {
+            if (_isOpen)
+            {
+                HideImmediate();
+                return;
+            }
+            if ((DateTime.UtcNow - _lastHideUtc).TotalMilliseconds < 180)
+                return;
+
+            _dark = dark;
+            _accent = accent;
+            _profile = profile;
+            BackColor = dark ? Color.FromArgb(32, 33, 38) : Color.White;
+            RebuildLayout(others);
+
+            Point anchorScreen = anchor.PointToScreen(new Point(anchor.Width / 2, anchor.Height));
+            Screen scr = Screen.FromControl(anchor);
+            int x = anchorScreen.X - Width / 2;
+            int y = anchorScreen.Y + 8;
+            if (x < scr.WorkingArea.Left + 8) x = scr.WorkingArea.Left + 8;
+            if (x + Width > scr.WorkingArea.Right - 8) x = scr.WorkingArea.Right - Width - 8;
+            if (y + Height > scr.WorkingArea.Bottom - 8) y = anchorScreen.Y - anchor.Height - Height - 8;
+
+            _targetX = x;
+            _targetY = y;
+            ApplyRoundedRegion();
+
+            _hoverIdx = -1;
+            _animTick = 0;
+            Opacity = 0.15;
+            Location = new Point(_targetX, _targetY - 7);
+            _isOpen = true;
+            if (!Visible)
+                Show(owner);
+            Activate();
+            Invalidate();
+            _animTimer.Start();
+        }
+
+        private void OnAnimTick(object sender, EventArgs e)
+        {
+            if (!_isOpen || IsDisposed || !IsHandleCreated)
+            {
+                _animTimer.Stop();
+                return;
+            }
+            _animTick++;
+            double t = Math.Min(1.0, (double)_animTick / AnimTicks);
+            double ease = 1.0 - Math.Pow(1.0 - t, 3.0);
+            Opacity = 0.15 + 0.85 * ease;
+            int dy = (int)Math.Round((1.0 - ease) * 7.0);
+            SetWindowPos(Handle, IntPtr.Zero, _targetX, _targetY - dy, Width, Height, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+            if (t >= 1.0)
+            {
+                Opacity = 1.0;
+                _animTimer.Stop();
+            }
+        }
+
+        private void ApplyRoundedRegion()
+        {
+            try
+            {
+                int pref = DWMWCP_ROUND;
+                DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
+            }
+            catch { }
+            Region oldReg = Region;
+            using (GraphicsPath rp = MakeRoundRect(new Rectangle(0, 0, Width, Height), CardRadius))
+            {
+                Region = new Region(rp);
+            }
+            if (oldReg != null) oldReg.Dispose();
+        }
+
+        private void ClearItemBitmaps()
+        {
+            if (_headerAvatar != null) { _headerAvatar.Dispose(); _headerAvatar = null; }
+            for (int i = 0; i < _items.Count; i++)
+            {
+                if (_items[i].AvatarBmp != null)
+                {
+                    _items[i].AvatarBmp.Dispose();
+                    _items[i].AvatarBmp = null;
+                }
+            }
+            _items.Clear();
+            _dividersY.Clear();
+        }
+
+        private static Color PickAccountBadgeColor(string seed, Color fallback)
+        {
+            Color[] palette = new Color[]
+            {
+                Color.FromArgb(14, 165, 233),
+                Color.FromArgb(16, 185, 129),
+                Color.FromArgb(245, 158, 11),
+                Color.FromArgb(236, 72, 153),
+                Color.FromArgb(99, 102, 241),
+                Color.FromArgb(20, 184, 166)
+            };
+            if (string.IsNullOrEmpty(seed)) return fallback;
+            int h = Math.Abs(seed.ToLowerInvariant().GetHashCode());
+            return palette[h % palette.Length];
+        }
+
+        private void RebuildLayout(List<UserProfile> others)
+        {
+            ClearItemBitmaps();
+            if (_profile != null)
+                _headerAvatar = AuthService.LoadAvatarBitmap(_profile, 44, _accent);
+
+            int y = 10;
+            _headerCardRect = new Rectangle(PadX, y, PopW - PadX * 2, HeaderH - 12);
+            y = _headerCardRect.Bottom + 8;
+
+            _dividersY.Add(y + DividerH / 2);
+            y += DividerH;
+
+            if (others != null && others.Count > 0)
+            {
+                for (int i = 0; i < others.Count; i++)
+                {
+                    UserProfile target = others[i];
+                    string sub = !string.IsNullOrEmpty(target.Email)
+                        ? target.Email
+                        : (!string.IsNullOrEmpty(target.Username) ? ("@" + target.Username) : "");
+                    string seed = !string.IsNullOrEmpty(target.Email) ? target.Email : target.Name;
+                    _items.Add(new PopItem
+                    {
+                        Kind = "account",
+                        Title = string.IsNullOrEmpty(target.Name) ? sub : target.Name,
+                        Sub = sub,
+                        Account = target,
+                        Bounds = new Rectangle(PadX, y, PopW - PadX * 2, AccountRowH),
+                        AvatarBmp = AuthService.LoadAvatarBitmap(target, 30, PickAccountBadgeColor(seed, _accent))
+                    });
+                    y += AccountRowH + 2;
+                }
+                _items.Add(new PopItem
+                {
+                    Kind = "google_switch",
+                    Title = "Переключить аккаунт Google…",
+                    Bounds = new Rectangle(PadX, y, PopW - PadX * 2, ActionRowH)
+                });
+                y += ActionRowH + 4;
+                _dividersY.Add(y + DividerH / 2);
+                y += DividerH;
+            }
+
+            _items.Add(new PopItem
+            {
+                Kind = "add",
+                Title = "Добавить аккаунт",
+                Bounds = new Rectangle(PadX, y, PopW - PadX * 2, ActionRowH)
+            });
+            y += ActionRowH + 4;
+
+            _dividersY.Add(y + DividerH / 2);
+            y += DividerH;
+
+            _items.Add(new PopItem
+            {
+                Kind = "settings",
+                Title = "Настройки аккаунта…",
+                Bounds = new Rectangle(PadX, y, PopW - PadX * 2, ActionRowH)
+            });
+            y += ActionRowH + 2;
+
+            _items.Add(new PopItem
+            {
+                Kind = "avatar",
+                Title = "Выбрать фото профиля…",
+                Bounds = new Rectangle(PadX, y, PopW - PadX * 2, ActionRowH)
+            });
+            y += ActionRowH + 2;
+
+            _items.Add(new PopItem
+            {
+                Kind = "signout",
+                Title = "Выйти из аккаунта",
+                Bounds = new Rectangle(PadX, y, PopW - PadX * 2, ActionRowH)
+            });
+            y += ActionRowH + PadBottom;
+
+            Size = new Size(PopW, y);
+        }
+
+        private static GraphicsPath MakeRoundRect(RectangleF r, float radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
+            if (d <= 0.5f) { p.AddRectangle(r); return p; }
+            p.AddArc(r.Left, r.Top, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int idx = -1;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                if (_items[i].Bounds.Contains(e.Location))
+                {
+                    idx = i;
+                    break;
+                }
+            }
+            if (idx != _hoverIdx)
+            {
+                _hoverIdx = idx;
+                Cursor = idx >= 0 ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hoverIdx != -1)
+            {
+                _hoverIdx = -1;
+                Cursor = Cursors.Default;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            if (_headerCardRect.Contains(e.Location))
+            {
+                HideImmediate();
+                if (AccountSettingsRequested != null)
+                    AccountSettingsRequested();
+                return;
+            }
+            for (int i = 0; i < _items.Count; i++)
+            {
+                if (_items[i].Bounds.Contains(e.Location))
+                {
+                    PopItem item = _items[i];
+                    HideImmediate();
+                    if (item.Kind == "account" && SwitchAccountRequested != null)
+                        SwitchAccountRequested(item.Account);
+                    else if (item.Kind == "google_switch" && GoogleChooserRequested != null)
+                        GoogleChooserRequested();
+                    else if (item.Kind == "add" && AddAccountRequested != null)
+                        AddAccountRequested();
+                    else if (item.Kind == "settings" && AccountSettingsRequested != null)
+                        AccountSettingsRequested();
+                    else if (item.Kind == "avatar" && PickAvatarRequested != null)
+                        PickAvatarRequested();
+                    else if (item.Kind == "signout" && SignOutRequested != null)
+                        SignOutRequested();
+                    return;
+                }
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            Color bg = _dark ? Color.FromArgb(34, 35, 40) : Color.White;
+            Color cardBg = _dark ? Color.FromArgb(44, 46, 53) : Color.FromArgb(245, 247, 250);
+            Color borderCol = _dark ? Color.FromArgb(66, 69, 78) : Color.FromArgb(224, 228, 234);
+            Color divCol = _dark ? Color.FromArgb(56, 58, 66) : Color.FromArgb(232, 236, 240);
+            Color hoverBg = _dark ? Color.FromArgb(52, 54, 63) : Color.FromArgb(241, 244, 248);
+            Color dangerHoverBg = _dark ? Color.FromArgb(66, 38, 42) : Color.FromArgb(254, 238, 238);
+            Color dangerFg = _dark ? Color.FromArgb(252, 129, 129) : Color.FromArgb(220, 38, 38);
+            Color fg = _dark ? Color.FromArgb(240, 242, 246) : Color.FromArgb(28, 30, 34);
+            Color muted = _dark ? Color.FromArgb(156, 163, 175) : Color.FromArgb(100, 116, 139);
+            Color iconFg = _dark ? Color.FromArgb(196, 202, 212) : Color.FromArgb(75, 85, 99);
+            Color accentSoft = Color.FromArgb(_dark ? 45 : 28, _accent.R, _accent.G, _accent.B);
+            Color accentText = _dark ? Color.FromArgb(Math.Min(255, _accent.R + 68), Math.Min(255, _accent.G + 78), Math.Min(255, _accent.B + 45)) : _accent;
+
+            g.Clear(bg);
+
+            // Карточка активного профиля сверху
+            using (GraphicsPath hp = MakeRoundRect(_headerCardRect, 14))
+            using (SolidBrush hbr = new SolidBrush(cardBg))
+                g.FillPath(hbr, hp);
+
+            if (_headerAvatar != null)
+            {
+                Rectangle avRect = new Rectangle(_headerCardRect.Left + 13, _headerCardRect.Top + (_headerCardRect.Height - 44) / 2, 44, 44);
+                g.DrawImage(_headerAvatar, avRect);
+                using (Pen rp = new Pen(Color.FromArgb(_dark ? 115 : 90, _accent), 1.5f))
+                    g.DrawEllipse(rp, avRect.X - 2.5f, avRect.Y - 2.5f, avRect.Width + 4.0f, avRect.Height + 4.0f);
+            }
+
+            if (_profile != null)
+            {
+                int tx = _headerCardRect.Left + 68;
+                int tw = _headerCardRect.Right - tx - 10;
+                string nameTxt = string.IsNullOrEmpty(_profile.Name) ? "Профиль" : _profile.Name;
+                string userTxt = !string.IsNullOrEmpty(_profile.Username) ? ("@" + _profile.Username) : "";
+                string mailTxt = _profile.Email ?? "";
+
+                using (StringFormat sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap, LineAlignment = StringAlignment.Near })
+                {
+                    int ty = _headerCardRect.Top + (string.IsNullOrEmpty(mailTxt) ? 18 : 11);
+                    using (Font fn = new Font("Segoe UI", 10f, FontStyle.Bold))
+                    using (SolidBrush nb = new SolidBrush(fg))
+                        g.DrawString(nameTxt, fn, nb, new RectangleF(tx, ty, tw, 20), sf);
+
+                    if (!string.IsNullOrEmpty(userTxt))
+                    {
+                        using (Font fu = new Font("Segoe UI", 8.5f, FontStyle.Bold))
+                        using (SolidBrush ub = new SolidBrush(accentText))
+                            g.DrawString(userTxt, fu, ub, new RectangleF(tx, ty + 20, tw, 16), sf);
+                    }
+                    if (!string.IsNullOrEmpty(mailTxt))
+                    {
+                        int my = string.IsNullOrEmpty(userTxt) ? (ty + 22) : (ty + 37);
+                        using (Font fm = new Font("Segoe UI", 8f))
+                        using (SolidBrush mb = new SolidBrush(muted))
+                            g.DrawString(mailTxt, fm, mb, new RectangleF(tx, my, tw, 16), sf);
+                    }
+                }
+            }
+
+            // Мягкие разделители
+            using (Pen dp = new Pen(divCol, 1f))
+            {
+                for (int i = 0; i < _dividersY.Count; i++)
+                    g.DrawLine(dp, 18, _dividersY[i], Width - 18, _dividersY[i]);
+            }
+
+            // Пункты меню со скруглённым hover
+            using (StringFormat sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap, LineAlignment = StringAlignment.Center })
+            using (Font fTitle = new Font("Segoe UI", 9.3f, FontStyle.Regular))
+            using (Font fAccTitle = new Font("Segoe UI", 9.1f, FontStyle.Bold))
+            using (Font fSub = new Font("Segoe UI", 7.8f))
+            {
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    PopItem it = _items[i];
+                    bool hover = (i == _hoverIdx);
+                    bool isDanger = (it.Kind == "signout");
+
+                    if (hover)
+                    {
+                        using (GraphicsPath ip = MakeRoundRect(it.Bounds, ItemRadius))
+                        using (SolidBrush hbr = new SolidBrush(isDanger ? dangerHoverBg : hoverBg))
+                            g.FillPath(hbr, ip);
+                    }
+
+                    if (it.Kind == "account")
+                    {
+                        if (it.AvatarBmp != null)
+                        {
+                            Rectangle av = new Rectangle(it.Bounds.Left + 10, it.Bounds.Top + (it.Bounds.Height - 30) / 2, 30, 30);
+                            g.DrawImage(it.AvatarBmp, av);
+                        }
+                        int tx = it.Bounds.Left + 48;
+                        int tw = it.Bounds.Right - tx - 10;
+                        using (SolidBrush tb = new SolidBrush(fg))
+                            g.DrawString(it.Title, fAccTitle, tb, new RectangleF(tx, it.Bounds.Top + 6, tw, 19), sf);
+                        if (!string.IsNullOrEmpty(it.Sub))
+                        {
+                            using (SolidBrush sb = new SolidBrush(muted))
+                                g.DrawString(it.Sub, fSub, sb, new RectangleF(tx, it.Bounds.Top + 24, tw, 16), sf);
+                        }
+                        continue;
+                    }
+
+                    Color curFg = (isDanger && hover) ? dangerFg : fg;
+                    Color curIc = (isDanger && hover) ? dangerFg : (it.Kind == "add" ? accentText : iconFg);
+                    int icCx = it.Bounds.Left + 21;
+                    int icCy = it.Bounds.Top + it.Bounds.Height / 2;
+
+                    if (it.Kind == "add")
+                    {
+                        using (SolidBrush cb = new SolidBrush(accentSoft))
+                            g.FillEllipse(cb, icCx - 11, icCy - 11, 22, 22);
+                    }
+                    DrawActionIcon(g, it.Kind, icCx, icCy, curIc);
+
+                    using (SolidBrush tb = new SolidBrush(curFg))
+                        g.DrawString(it.Title, fTitle, tb, new RectangleF(it.Bounds.Left + 40, it.Bounds.Top, it.Bounds.Width - 48, it.Bounds.Height), sf);
+                }
+            }
+
+            // Тонкая сглаженная рамка по скруглённому периметру
+            using (GraphicsPath bp = MakeRoundRect(new RectangleF(0.8f, 0.8f, Width - 2.2f, Height - 2.2f), CardRadius))
+            using (Pen bpen = new Pen(borderCol, 1.2f))
+                g.DrawPath(bpen, bp);
+        }
+
+        private static void DrawActionIcon(Graphics g, string kind, int cx, int cy, Color col)
+        {
+            using (Pen p = new Pen(col, 1.6f))
+            {
+                p.StartCap = LineCap.Round;
+                p.EndCap = LineCap.Round;
+                p.LineJoin = LineJoin.Round;
+
+                if (kind == "add")
+                {
+                    g.DrawLine(p, cx - 4.5f, cy, cx + 4.5f, cy);
+                    g.DrawLine(p, cx, cy - 4.5f, cx, cy + 4.5f);
+                }
+                else if (kind == "google_switch")
+                {
+                    // Две встречные стрелки переключения
+                    g.DrawLine(p, cx - 6, cy - 2.5f, cx + 6, cy - 2.5f);
+                    g.DrawLine(p, cx + 3, cy - 5.5f, cx + 6, cy - 2.5f);
+                    g.DrawLine(p, cx + 6, cy + 2.5f, cx - 6, cy + 2.5f);
+                    g.DrawLine(p, cx - 3, cy + 5.5f, cx - 6, cy + 2.5f);
+                }
+                else if (kind == "settings")
+                {
+                    // Минималистичная шестерёнка настроек аккаунта
+                    g.DrawEllipse(p, cx - 2.6f, cy - 2.6f, 5.2f, 5.2f);
+                    g.DrawEllipse(p, cx - 5.2f, cy - 5.2f, 10.4f, 10.4f);
+                    for (int t = 0; t < 8; t++)
+                    {
+                        double ang = t * Math.PI / 4.0;
+                        float x1 = cx + (float)(Math.Cos(ang) * 5.0);
+                        float y1 = cy + (float)(Math.Sin(ang) * 5.0);
+                        float x2 = cx + (float)(Math.Cos(ang) * 6.9);
+                        float y2 = cy + (float)(Math.Sin(ang) * 6.9);
+                        g.DrawLine(p, x1, y1, x2, y2);
+                    }
+                }
+                else if (kind == "avatar")
+                {
+                    // Минималистичная иконка фото / камеры
+                    using (GraphicsPath rp = MakeRoundRect(new RectangleF(cx - 6.5f, cy - 4.5f, 13f, 9.5f), 2.5f))
+                        g.DrawPath(p, rp);
+                    g.DrawLine(p, cx - 2.8f, cy - 4.5f, cx - 1.8f, cy - 6.5f);
+                    g.DrawLine(p, cx - 1.8f, cy - 6.5f, cx + 1.8f, cy - 6.5f);
+                    g.DrawLine(p, cx + 1.8f, cy - 6.5f, cx + 2.8f, cy - 4.5f);
+                    g.DrawEllipse(p, cx - 2.3f, cy - 2.0f, 4.6f, 4.6f);
+                }
+                else if (kind == "signout")
+                {
+                    // Выход: скоба двери + стрелка вправо
+                    g.DrawLine(p, cx - 1, cy - 6, cx - 5.5f, cy - 6);
+                    g.DrawLine(p, cx - 5.5f, cy - 6, cx - 5.5f, cy + 6);
+                    g.DrawLine(p, cx - 5.5f, cy + 6, cx - 1, cy + 6);
+                    g.DrawLine(p, cx - 2, cy, cx + 6, cy);
+                    g.DrawLine(p, cx + 3, cy - 3.2f, cx + 6, cy);
+                    g.DrawLine(p, cx + 3, cy + 3.2f, cx + 6, cy);
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _animTimer.Stop();
+                _animTimer.Dispose();
+                ClearItemBitmaps();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class AccountSettingsDialog : Form
+    {
+        public string ResultName { get; private set; }
+        public string ResultUsername { get; private set; }
+        public bool ResultSoundEnabled { get; private set; }
+
+        private readonly UserProfile _profile;
+        private readonly Color _accent;
+        private readonly Action _pickAvatarAction;
+        private readonly Action _testSoundAction;
+        private readonly PictureBox _avatarBox;
+        private readonly TextBox _nameBox;
+        private readonly TextBox _userBox;
+        private readonly CheckBox _soundCheck;
+        private readonly Label _userHint;
+        private readonly Label _errLbl;
+        private readonly long _nextChangeMs;
+
+        public AccountSettingsDialog(UserProfile profile, bool soundEnabled, bool dark, Color accent, Action pickAvatarAction, Action testSoundAction)
+        {
+            _profile = profile;
+            _accent = accent;
+            _pickAvatarAction = pickAvatarAction;
+            _testSoundAction = testSoundAction;
+            _nextChangeMs = AuthService.GetUsernameNextChangeMs(profile);
+
+            Text = "Настройки аккаунта — TerraLume";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            ClientSize = new Size(430, 392);
+            Font = new Font("Segoe UI", 9.5f);
+
+            Color bg = dark ? Color.FromArgb(30, 31, 36) : Color.FromArgb(248, 250, 252);
+            Color card = dark ? Color.FromArgb(40, 42, 49) : Color.White;
+            Color fg = dark ? Color.FromArgb(240, 242, 246) : Color.FromArgb(24, 26, 30);
+            Color muted = dark ? Color.FromArgb(156, 163, 175) : Color.FromArgb(100, 116, 139);
+            Color inputBg = dark ? Color.FromArgb(26, 27, 32) : Color.FromArgb(241, 245, 249);
+            Color btnSecBg = dark ? Color.FromArgb(52, 54, 63) : Color.FromArgb(226, 232, 240);
+
+            BackColor = bg;
+            ForeColor = fg;
+
+            // Карточка аватара + почты
+            Panel hdr = new Panel();
+            hdr.Location = new Point(20, 18);
+            hdr.Size = new Size(390, 86);
+            hdr.BackColor = card;
+            Controls.Add(hdr);
+
+            _avatarBox = new PictureBox();
+            _avatarBox.Location = new Point(14, 11);
+            _avatarBox.Size = new Size(64, 64);
+            _avatarBox.SizeMode = PictureBoxSizeMode.Zoom;
+            _avatarBox.Image = AuthService.LoadAvatarBitmap(profile, 64, accent);
+            hdr.Controls.Add(_avatarBox);
+
+            string mail = string.IsNullOrEmpty(profile.Email) ? "Без привязанной почты" : profile.Email;
+            string provLabel = string.Equals(profile.Provider, "google", StringComparison.OrdinalIgnoreCase)
+                ? "Google аккаунт"
+                : "Локальный аккаунт";
+
+            Label emailLbl = new Label();
+            emailLbl.Text = mail;
+            emailLbl.Location = new Point(92, 16);
+            emailLbl.Size = new Size(188, 22);
+            emailLbl.ForeColor = fg;
+            emailLbl.Font = new Font("Segoe UI", 9.6f, FontStyle.Bold);
+            emailLbl.AutoEllipsis = true;
+            hdr.Controls.Add(emailLbl);
+
+            Label provLbl = new Label();
+            provLbl.Text = provLabel;
+            provLbl.Location = new Point(92, 40);
+            provLbl.Size = new Size(180, 18);
+            provLbl.ForeColor = muted;
+            provLbl.Font = new Font("Segoe UI", 8.5f);
+            hdr.Controls.Add(provLbl);
+
+            Button avBtn = new Button();
+            avBtn.Text = "Фото";
+            avBtn.Location = new Point(296, 27);
+            avBtn.Size = new Size(78, 32);
+            avBtn.FlatStyle = FlatStyle.Flat;
+            avBtn.FlatAppearance.BorderSize = 0;
+            avBtn.BackColor = btnSecBg;
+            avBtn.ForeColor = fg;
+            avBtn.Cursor = Cursors.Hand;
+            avBtn.Click += delegate
+            {
+                if (_pickAvatarAction != null)
+                {
+                    _pickAvatarAction();
+                    Image old = _avatarBox.Image;
+                    _avatarBox.Image = AuthService.LoadAvatarBitmap(_profile, 64, _accent);
+                    if (old != null) old.Dispose();
+                }
+            };
+            hdr.Controls.Add(avBtn);
+
+            // Имя
+            Label nameLbl = new Label();
+            nameLbl.Text = "Имя профиля";
+            nameLbl.Location = new Point(20, 122);
+            nameLbl.Size = new Size(390, 20);
+            nameLbl.ForeColor = muted;
+            nameLbl.Font = new Font("Segoe UI", 8.8f, FontStyle.Bold);
+            Controls.Add(nameLbl);
+
+            _nameBox = new TextBox();
+            _nameBox.Location = new Point(20, 145);
+            _nameBox.Size = new Size(390, 28);
+            _nameBox.BackColor = inputBg;
+            _nameBox.ForeColor = fg;
+            _nameBox.BorderStyle = BorderStyle.FixedSingle;
+            _nameBox.Font = new Font("Segoe UI", 10.5f);
+            _nameBox.Text = profile.Name ?? "";
+            Controls.Add(_nameBox);
+
+            // Юзернейм
+            Label userLbl = new Label();
+            userLbl.Text = "Юзернейм (для чатов и приветствия)";
+            userLbl.Location = new Point(20, 186);
+            userLbl.Size = new Size(390, 20);
+            userLbl.ForeColor = muted;
+            userLbl.Font = new Font("Segoe UI", 8.8f, FontStyle.Bold);
+            Controls.Add(userLbl);
+
+            Label atLbl = new Label();
+            atLbl.Text = "@";
+            atLbl.Location = new Point(20, 212);
+            atLbl.Size = new Size(20, 24);
+            atLbl.ForeColor = accent;
+            atLbl.Font = new Font("Segoe UI", 11f, FontStyle.Bold);
+            Controls.Add(atLbl);
+
+            _userBox = new TextBox();
+            _userBox.Location = new Point(40, 209);
+            _userBox.Size = new Size(370, 28);
+            _userBox.BackColor = inputBg;
+            _userBox.ForeColor = fg;
+            _userBox.BorderStyle = BorderStyle.FixedSingle;
+            _userBox.Font = new Font("Segoe UI", 10.5f);
+            _userBox.Text = profile.Username ?? "";
+            _userBox.Enabled = (_nextChangeMs <= 0);
+            Controls.Add(_userBox);
+
+            _userHint = new Label();
+            _userHint.Location = new Point(20, 241);
+            _userHint.Size = new Size(390, 20);
+            _userHint.ForeColor = muted;
+            _userHint.Font = new Font("Segoe UI", 8.1f);
+            _userHint.Text = _nextChangeMs > 0
+                ? ("Менять раз в 7 дней. Осталось: " + AuthService.FormatCooldownRemaining(_nextChangeMs) + " (до " + AuthService.FormatNextChangeDateLocal(_nextChangeMs) + ")")
+                : "Латиница, цифры, точка или _ (3–24 симв.). Меняется раз в 7 дней.";
+            Controls.Add(_userHint);
+
+            // Звук уведомлений
+            _soundCheck = new CheckBox();
+            _soundCheck.Text = "Звук уведомлений в чатах";
+            _soundCheck.Location = new Point(20, 276);
+            _soundCheck.Size = new Size(260, 24);
+            _soundCheck.Checked = soundEnabled;
+            _soundCheck.ForeColor = fg;
+            _soundCheck.Cursor = Cursors.Hand;
+            Controls.Add(_soundCheck);
+
+            Button testBtn = new Button();
+            testBtn.Text = "Проверить звук";
+            testBtn.Location = new Point(288, 272);
+            testBtn.Size = new Size(122, 30);
+            testBtn.FlatStyle = FlatStyle.Flat;
+            testBtn.FlatAppearance.BorderSize = 0;
+            testBtn.BackColor = btnSecBg;
+            testBtn.ForeColor = fg;
+            testBtn.Font = new Font("Segoe UI", 8.6f);
+            testBtn.Cursor = Cursors.Hand;
+            testBtn.Click += delegate
+            {
+                if (_testSoundAction != null) _testSoundAction();
+            };
+            Controls.Add(testBtn);
+
+            _errLbl = new Label();
+            _errLbl.Location = new Point(20, 308);
+            _errLbl.Size = new Size(390, 20);
+            _errLbl.ForeColor = Color.FromArgb(248, 113, 113);
+            _errLbl.Font = new Font("Segoe UI", 8.5f);
+            Controls.Add(_errLbl);
+
+            Button cancelBtn = new Button();
+            cancelBtn.Text = "Отмена";
+            cancelBtn.DialogResult = DialogResult.Cancel;
+            cancelBtn.Location = new Point(206, 338);
+            cancelBtn.Size = new Size(96, 34);
+            cancelBtn.FlatStyle = FlatStyle.Flat;
+            cancelBtn.FlatAppearance.BorderSize = 0;
+            cancelBtn.BackColor = btnSecBg;
+            cancelBtn.ForeColor = fg;
+            cancelBtn.Cursor = Cursors.Hand;
+            Controls.Add(cancelBtn);
+
+            Button saveBtn = new Button();
+            saveBtn.Text = "Сохранить";
+            saveBtn.Location = new Point(312, 338);
+            saveBtn.Size = new Size(98, 34);
+            saveBtn.FlatStyle = FlatStyle.Flat;
+            saveBtn.FlatAppearance.BorderSize = 0;
+            saveBtn.BackColor = accent;
+            saveBtn.ForeColor = Color.White;
+            saveBtn.Font = new Font("Segoe UI", 9.4f, FontStyle.Bold);
+            saveBtn.Cursor = Cursors.Hand;
+            saveBtn.Click += OnSaveClick;
+            Controls.Add(saveBtn);
+
+            AcceptButton = saveBtn;
+            CancelButton = cancelBtn;
+        }
+
+        private void OnSaveClick(object sender, EventArgs e)
+        {
+            string name = (_nameBox.Text ?? "").Trim();
+            if (name.Length == 0)
+            {
+                _errLbl.Text = "Введите имя профиля.";
+                return;
+            }
+            string rawU = _userBox.Text ?? "";
+            string cleanU = AuthService.NormalizeUsername(rawU);
+            if (_userBox.Enabled && !string.IsNullOrEmpty(cleanU) && !AuthService.IsValidUsername(cleanU))
+            {
+                _errLbl.Text = "Юзернейм: латиница, цифры, точка или _ (3–24 симв.).";
+                return;
+            }
+            ResultName = name;
+            ResultUsername = _userBox.Enabled ? cleanU : (_profile.Username ?? "");
+            ResultSoundEnabled = _soundCheck.Checked;
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _avatarBox != null && _avatarBox.Image != null)
+            {
+                Image im = _avatarBox.Image;
+                _avatarBox.Image = null;
+                im.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+}
