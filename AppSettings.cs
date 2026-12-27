@@ -19,11 +19,12 @@ namespace TerraLume
         public bool ShowNewTabLogo = true;
         public bool ShowTabFavicons = true;
         public bool SafeSearch = true;
-        public bool AllowNewTabs = false;
+        public bool AllowNewTabs = true;
         public bool SearchCellMode = false;         // false = вкладки (Все/Картинки/Видео/Покупки), true = 4 ячейки
 
         // Фон и обои
-        public string HomeBgStyle = "glow";         // "glow"|"aurora"|"sunset"|"mesh"|"dots"|"grid"|"waves"|"solid"|"image"
+        public string HomeBgStyle = "glow";         // "glow"|"aurora"|"sunset"|"mesh"|"dots"|"grid"|"waves"|"solid"|"live"|"image"
+        public string LiveWallpaper = "stars";      // "stars"|"nebula"|"rain"|"particles"|"matrix"|"sakura"|"aurora_live"|"ocean_live"
         public int WallpaperDim = 45;               // 0..85
         public int WallpaperBlur = 0;               // 0..20
         public string WallpaperFit = "cover";       // "cover" | "contain" | "tile"
@@ -79,7 +80,11 @@ namespace TerraLume
         };
         public static readonly string[] AllowedBgStyles = new string[]
         {
-            "glow", "aurora", "sunset", "mesh", "dots", "grid", "waves", "solid", "image"
+            "glow", "aurora", "sunset", "mesh", "dots", "grid", "waves", "solid", "live", "image"
+        };
+        public static readonly string[] AllowedLiveWallpapers = new string[]
+        {
+            "stars", "nebula", "rain", "particles", "matrix", "sakura", "aurora_live", "ocean_live"
         };
 
         public static bool DetectSystemDark()
@@ -213,6 +218,11 @@ namespace TerraLume
                 string hb = Convert.ToString(v).ToLowerInvariant();
                 if (IsAllowed(hb, AllowedBgStyles)) HomeBgStyle = hb;
             }
+            if (dict.TryGetValue("live_wallpaper", out v) && v != null)
+            {
+                string lw = Convert.ToString(v).ToLowerInvariant();
+                if (IsAllowed(lw, AllowedLiveWallpapers)) LiveWallpaper = lw;
+            }
             if (dict.TryGetValue("wallpaper_dim", out v) && v != null) WallpaperDim = ClampInt(v, 0, 85, 45);
             if (dict.TryGetValue("wallpaper_blur", out v) && v != null) WallpaperBlur = ClampInt(v, 0, 20, 0);
             if (dict.TryGetValue("wallpaper_fit", out v) && v != null)
@@ -325,6 +335,7 @@ namespace TerraLume
             dict["show_newtab_logo"] = ShowNewTabLogo;
             dict["show_tab_favicons"] = ShowTabFavicons;
             dict["home_bg_style"] = HomeBgStyle;
+            dict["live_wallpaper"] = LiveWallpaper;
             dict["wallpaper_dim"] = WallpaperDim;
             dict["wallpaper_blur"] = WallpaperBlur;
             dict["wallpaper_fit"] = WallpaperFit;
@@ -423,7 +434,8 @@ namespace TerraLume
             {
                 Theme = "system"; Accent = "#0F766E"; Accent2 = ""; CustomBgHex = "";
                 AddressRadius = 18; UiDensity = "normal";
-                HomeBgStyle = "glow"; WallpaperDim = 45; WallpaperBlur = 0; WallpaperFit = "cover";
+                HomeBgStyle = "glow";
+            LiveWallpaper = "stars"; WallpaperDim = 45; WallpaperBlur = 0; WallpaperFit = "cover";
                 HomeBgAnimate = true; HomeVignette = false;
                 GlassCards = true; HomeCardOpacity = 100; ShadowDepth = "soft"; EnableAnimations = true;
                 FontFamily = "Segoe UI"; FontScale = 100;
@@ -467,9 +479,10 @@ namespace TerraLume
             ShowNewTabLogo = true;
             ShowTabFavicons = true;
             SafeSearch = true;
-            AllowNewTabs = false;
+            AllowNewTabs = true;
             SearchCellMode = false;
             HomeBgStyle = "glow";
+            LiveWallpaper = "stars";
             WallpaperDim = 45;
             WallpaperBlur = 0;
             WallpaperFit = "cover";

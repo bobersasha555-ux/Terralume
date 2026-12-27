@@ -10,6 +10,8 @@ namespace TerraLume
     {
         public string Title = "Новая вкладка";
         public Image Favicon = null;
+        public double OpenProgress = 1.0;
+        public long OpenStartMs = 0;
     }
 
     internal sealed class TabStrip : Control
@@ -40,6 +42,9 @@ namespace TerraLume
         private bool _isMaximized = false;
         private int _dragIndex = -1;
         private int _dragStartX = 0;
+        private readonly Timer _animTimer;
+        private readonly System.Diagnostics.Stopwatch _animSw = System.Diagnostics.Stopwatch.StartNew();
+        private const double OpenAnimMs = 220.0;
 
         private const int TopMargin = 6;
         private const int MaxTabWidth = 220;
@@ -132,6 +137,35 @@ namespace TerraLume
             Height = 38;
             BackColor = _bgStrip;
             Font = new Font("Segoe UI", 9.25f, FontStyle.Regular);
+            _animTimer = new Timer();
+            _animTimer.Interval = 12;
+            _animTimer.Tick += OnAnimTick;
+        }
+
+        private void OnAnimTick(object sender, EventArgs e)
+        {
+            long nowMs = _animSw.ElapsedMilliseconds;
+            bool anyActive = false;
+            for (int i = 0; i < _tabs.Count; i++)
+            {
+                TabInfo t = _tabs[i];
+                if (t.OpenProgress < 1.0)
+                {
+                    double p = (nowMs - t.OpenStartMs) / OpenAnimMs;
+                    if (p >= 1.0)
+                    {
+                        t.OpenProgress = 1.0;
+                    }
+                    else
+                    {
+                        t.OpenProgress = Math.Max(0.0, p);
+                        anyActive = true;
+                    }
+                }
+            }
+            Invalidate();
+            if (!anyActive)
+                _animTimer.Stop();
         }
 
         public int SelectedIndex { get { return _selectedIndex; } }
@@ -139,7 +173,14 @@ namespace TerraLume
 
         public int AddTab(string title)
         {
-            _tabs.Add(new TabInfo { Title = string.IsNullOrEmpty(title) ? "Новая вкладка" : title });
+            _tabs.Add(new TabInfo
+            {
+                Title = string.IsNullOrEmpty(title) ? "Новая вкладка" : title,
+                OpenProgress = 0.0,
+                OpenStartMs = _animSw.ElapsedMilliseconds
+            });
+            if (!_animTimer.Enabled)
+                _animTimer.Start();
             Invalidate();
             return _tabs.Count - 1;
         }
@@ -197,6 +238,14 @@ namespace TerraLume
             return new Rectangle(4, 2, LogoAreaWidth - 8, Height - 4);
         }
 
+        private static double EaseOutCubic(double t)
+        {
+            if (t <= 0.0) return 0.0;
+            if (t >= 1.0) return 1.0;
+            double inv = 1.0 - t;
+            return 1.0 - inv * inv * inv;
+        }
+
         private List<Rectangle> GetTabRects()
         {
             List<Rectangle> rects = new List<Rectangle>(_tabs.Count);
@@ -205,12 +254,15 @@ namespace TerraLume
             int winBtnsTotal = WinBtnWidth * 3;
             int plusReserve = _showNewTabBtn ? (PlusSize + 8) : 0;
             int available = Math.Max(100, Width - LogoAreaWidth - winBtnsTotal - plusReserve - 20);
-            int w = Math.Max(MinTabWidth, Math.Min(MaxTabWidth, available / _tabs.Count));
+            int fullW = Math.Max(MinTabWidth, Math.Min(MaxTabWidth, available / _tabs.Count));
             int h = Height - TopMargin;
             int x = LogoAreaWidth + 2;
             for (int i = 0; i < _tabs.Count; i++)
             {
-                rects.Add(new Rectangle(x, TopMargin, w, h));
+                double ease = EaseOutCubic(_tabs[i].OpenProgress);
+                int w = Math.Max(18, (int)Math.Round(fullW * (0.20 + 0.80 * ease)));
+                int dy = (int)Math.Round((1.0 - ease) * 10.0);
+                rects.Add(new Rectangle(x, TopMargin + dy, w, Math.Max(8, h - dy)));
                 x += w + 2;
             }
             return rects;
@@ -289,19 +341,27 @@ namespace TerraLume
                 Rectangle r = rects[i];
                 bool active = (i == _selectedIndex);
                 bool hover = (i == _hoverTab);
+                double ease = EaseOutCubic(_tabs[i].OpenProgress);
+                bool animating = (_tabs[i].OpenProgress < 1.0);
+                int alpha = animating ? Math.Max(20, Math.Min(255, (int)Math.Round(ease * 255.0))) : 255;
+
+                GraphicsState clipState = animating ? g.Save() : null;
+                if (animating) g.SetClip(r);
 
                 if (active)
                 {
+                    Color fill = animating ? BlendColor(_bgStrip, _bgActive, ease) : _bgActive;
                     using (GraphicsPath path = TopRoundedRect(r, 8))
-                    using (SolidBrush br = new SolidBrush(_bgActive))
+                    using (SolidBrush br = new SolidBrush(fill))
                     {
                         g.FillPath(br, path);
                     }
                 }
                 else if (hover)
                 {
+                    Color fill = animating ? BlendColor(_bgStrip, _bgHover, ease) : _bgHover;
                     using (GraphicsPath path = TopRoundedRect(r, 8))
-                    using (SolidBrush br = new SolidBrush(_bgHover))
+                    using (SolidBrush br = new SolidBrush(fill))
                     {
                         g.FillPath(br, path);
                     }
@@ -310,7 +370,7 @@ namespace TerraLume
                 Rectangle cr = GetCloseRect(r);
                 int textLeft = r.X + 12;
                 Image fav = _showFavicons ? _tabs[i].Favicon : null;
-                if (fav != null)
+                if (fav != null && (!animating || r.Width >= 42))
                 {
                     int iconSize = 16;
                     Rectangle iconRect = new Rectangle(r.X + 10, r.Y + (r.Height - iconSize) / 2, iconSize, iconSize);
@@ -320,27 +380,39 @@ namespace TerraLume
                     g.InterpolationMode = prevMode;
                     textLeft = iconRect.Right + 7;
                 }
-                Rectangle textRect = new Rectangle(textLeft, r.Y, Math.Max(10, cr.Left - textLeft - 4), r.Height);
-                TextRenderer.DrawText(
-                    g,
-                    _tabs[i].Title,
-                    Font,
-                    textRect,
-                    active ? _textActive : _textInactive,
-                    TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                if (!animating || r.Width >= 56)
+                {
+                    Rectangle textRect = new Rectangle(textLeft, r.Y, Math.Max(10, cr.Left - textLeft - 4), r.Height);
+                    Color baseTxt = active ? _textActive : _textInactive;
+                    Color txtCol = animating ? BlendColor(_bgActive, baseTxt, ease) : baseTxt;
+                    TextRenderer.DrawText(
+                        g,
+                        _tabs[i].Title,
+                        Font,
+                        textRect,
+                        txtCol,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                }
 
-                if (i == _hoverClose)
+                if (!animating || r.Width >= 48)
                 {
-                    using (SolidBrush cbr = new SolidBrush(_closeHover))
-                        g.FillEllipse(cbr, cr);
+                    if (i == _hoverClose)
+                    {
+                        using (SolidBrush cbr = new SolidBrush(_closeHover))
+                            g.FillEllipse(cbr, cr);
+                    }
+                    Color xBase = (active || i == _hoverClose) ? _textActive : _textInactive;
+                    Color xCol = animating ? Color.FromArgb(alpha, xBase.R, xBase.G, xBase.B) : xBase;
+                    using (Pen xpen = new Pen(xCol, 1.4f))
+                    {
+                        int cx = cr.X + cr.Width / 2;
+                        int cy = cr.Y + cr.Height / 2;
+                        g.DrawLine(xpen, cx - 3, cy - 3, cx + 3, cy + 3);
+                        g.DrawLine(xpen, cx + 3, cy - 3, cx - 3, cy + 3);
+                    }
                 }
-                using (Pen xpen = new Pen(active || i == _hoverClose ? _textActive : _textInactive, 1.4f))
-                {
-                    int cx = cr.X + cr.Width / 2;
-                    int cy = cr.Y + cr.Height / 2;
-                    g.DrawLine(xpen, cx - 3, cy - 3, cx + 3, cy + 3);
-                    g.DrawLine(xpen, cx + 3, cy - 3, cx - 3, cy + 3);
-                }
+
+                if (clipState != null) g.Restore(clipState);
             }
 
             // Кнопка "+" (показывается только если включена в Основные настройки)
@@ -577,6 +649,29 @@ namespace TerraLume
         {
             _dragIndex = -1;
             base.OnMouseUp(e);
+        }
+
+        private static Color BlendColor(Color a, Color b, double t)
+        {
+            if (t <= 0.0) return a;
+            if (t >= 1.0) return b;
+            int r = (int)Math.Round(a.R + (b.R - a.R) * t);
+            int gr = (int)Math.Round(a.G + (b.G - a.G) * t);
+            int bl = (int)Math.Round(a.B + (b.B - a.B) * t);
+            return Color.FromArgb(
+                Math.Max(0, Math.Min(255, r)),
+                Math.Max(0, Math.Min(255, gr)),
+                Math.Max(0, Math.Min(255, bl)));
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _animTimer != null)
+            {
+                _animTimer.Stop();
+                _animTimer.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 }

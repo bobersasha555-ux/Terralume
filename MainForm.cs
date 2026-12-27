@@ -191,18 +191,33 @@ namespace TerraLume
         private readonly string _startArg;
         private bool _closing;
         private bool _isFullscreen;
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOZORDER = 0x0004;
+
         private FormWindowState _preFsWindowState = FormWindowState.Normal;
         private Rectangle _preFsBounds;
+        private Timer _openAnimTimer;
+        private readonly System.Diagnostics.Stopwatch _openAnimSw = new System.Diagnostics.Stopwatch();
+        private double _openAnimStartOp;
+        private int _openAnimDurationMs = 300;
+        private int _openAnimTargetX;
+        private int _openAnimTargetY;
+        private int _openAnimLiftPx;
+        private bool _didInitialShowAnim;
 
         public MainForm(string startArg)
         {
             _startArg = startArg;
             _cfg = AppSettings.Load();
             Text = "Новая вкладка — " + AppName;
-            BackColor = Color.White;
+            BackColor = _cfg.IsDark ? Color.FromArgb(28, 29, 32) : Color.FromArgb(248, 250, 252);
             Size = new Size(1220, 790);
             MinimumSize = new Size(480, 360);
             StartPosition = FormStartPosition.CenterScreen;
+            Opacity = 0.0;
             KeyPreview = true;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
@@ -640,6 +655,7 @@ namespace TerraLume
                 try { Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnSystemPrefChanged; } catch { }
                 try { _chatPollTimer.Stop(); _chatPollTimer.Dispose(); } catch { }
                 try { _mediaTimer.Stop(); _mediaTimer.Dispose(); } catch { }
+                try { if (_openAnimTimer != null) { _openAnimTimer.Stop(); _openAnimTimer.Dispose(); _openAnimTimer = null; } } catch { }
                 try { _trayIcon.Visible = false; _trayIcon.Dispose(); } catch { }
                 _suggestPopup.HideNoFocus();
                 _suggestPopup.Dispose();
@@ -769,10 +785,86 @@ namespace TerraLume
             catch { }
         }
 
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            if (!_didInitialShowAnim)
+            {
+                _didInitialShowAnim = true;
+                StartSmoothOpenAnim(0.0, 300, WindowState == FormWindowState.Normal ? 18 : 0);
+            }
+        }
+
+        private void StartSmoothOpenAnim(double startOpacity, int durationMs, int liftPx)
+        {
+            if (_closing || IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                if (_openAnimTimer != null)
+                {
+                    _openAnimTimer.Stop();
+                    _openAnimTimer.Dispose();
+                    _openAnimTimer = null;
+                }
+                _openAnimStartOp = Math.Max(0.0, Math.Min(0.95, startOpacity));
+                _openAnimDurationMs = Math.Max(120, durationMs);
+                _openAnimLiftPx = (WindowState == FormWindowState.Normal && !_isFullscreen) ? Math.Max(0, liftPx) : 0;
+                _openAnimTargetX = Left;
+                _openAnimTargetY = Top;
+
+                Opacity = _openAnimStartOp;
+                if (_openAnimLiftPx > 0)
+                    SetWindowPos(Handle, IntPtr.Zero, _openAnimTargetX, _openAnimTargetY + _openAnimLiftPx, Width, Height, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+
+                _openAnimSw.Reset();
+                _openAnimSw.Start();
+                _openAnimTimer = new Timer();
+                _openAnimTimer.Interval = 12;
+                _openAnimTimer.Tick += OnOpenAnimTick;
+                _openAnimTimer.Start();
+            }
+            catch
+            {
+                try { Opacity = 1.0; } catch { }
+            }
+        }
+
+        private void OnOpenAnimTick(object sender, EventArgs e)
+        {
+            if (_closing || IsDisposed || !IsHandleCreated)
+            {
+                if (_openAnimTimer != null) { _openAnimTimer.Stop(); _openAnimTimer.Dispose(); _openAnimTimer = null; }
+                return;
+            }
+            double t = Math.Min(1.0, _openAnimSw.Elapsed.TotalMilliseconds / (double)_openAnimDurationMs);
+            double ease = 1.0 - Math.Pow(1.0 - t, 3.0);
+            Opacity = _openAnimStartOp + (1.0 - _openAnimStartOp) * ease;
+            if (_openAnimLiftPx > 0 && WindowState == FormWindowState.Normal && !_isFullscreen)
+            {
+                int dy = (int)Math.Round((1.0 - ease) * _openAnimLiftPx);
+                SetWindowPos(Handle, IntPtr.Zero, _openAnimTargetX, _openAnimTargetY + dy, Width, Height, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+            }
+            if (t >= 1.0)
+            {
+                Opacity = 1.0;
+                if (_openAnimLiftPx > 0 && WindowState == FormWindowState.Normal && !_isFullscreen)
+                    SetWindowPos(Handle, IntPtr.Zero, _openAnimTargetX, _openAnimTargetY, Width, Height, SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+                _openAnimSw.Stop();
+                if (_openAnimTimer != null)
+                {
+                    _openAnimTimer.Stop();
+                    _openAnimTimer.Dispose();
+                    _openAnimTimer = null;
+                }
+            }
+        }
+
         private void RestoreExistingWindow()
         {
             try
             {
+                bool wasHiddenOrMin = !Visible || WindowState == FormWindowState.Minimized;
+                if (wasHiddenOrMin) Opacity = 0.25;
                 if (!Visible) Show();
                 if (WindowState == FormWindowState.Minimized)
                     WindowState = FormWindowState.Normal;
@@ -781,8 +873,13 @@ namespace TerraLume
                 BringToFront();
                 Activate();
                 TopMost = wasTop;
+                if (wasHiddenOrMin)
+                    StartSmoothOpenAnim(0.25, 190, 8);
             }
-            catch { }
+            catch
+            {
+                try { Opacity = 1.0; } catch { }
+            }
         }
 
         protected override void WndProc(ref Message m)
@@ -4245,7 +4342,20 @@ namespace TerraLume
                     else if (key == "home_bg_style")
                     {
                         string hb = Convert.ToString(valObj).ToLowerInvariant();
-                        if (hb == "glow" || hb == "aurora" || hb == "sunset" || hb == "mesh" || hb == "dots" || hb == "grid" || hb == "waves" || hb == "solid" || hb == "image") _cfg.HomeBgStyle = hb;
+                        if (hb == "glow" || hb == "aurora" || hb == "sunset" || hb == "mesh" || hb == "dots" || hb == "grid" || hb == "waves" || hb == "solid" || hb == "live" || hb == "image") _cfg.HomeBgStyle = hb;
+                    }
+                    else if (key == "live_wallpaper")
+                    {
+                        string lw = Convert.ToString(valObj).ToLowerInvariant();
+                        if (lw == "off" || lw == "")
+                        {
+                            if (_cfg.HomeBgStyle == "live") _cfg.HomeBgStyle = "glow";
+                        }
+                        else if (lw == "stars" || lw == "nebula" || lw == "rain" || lw == "particles" || lw == "matrix" || lw == "sakura" || lw == "aurora_live" || lw == "ocean_live")
+                        {
+                            _cfg.LiveWallpaper = lw;
+                            _cfg.HomeBgStyle = "live";
+                        }
                     }
                     else if (key == "wallpaper_dim")
                     {

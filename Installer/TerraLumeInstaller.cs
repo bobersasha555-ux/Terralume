@@ -15,7 +15,7 @@ namespace TerraLumeSetup
     internal static class InstallerMeta
     {
         public const string AppName = "TerraLume";
-        public const string Version = "0.1.6";
+        public const string Version = "0.1.7";
         public const string Publisher = "TerraLume";
     }
 
