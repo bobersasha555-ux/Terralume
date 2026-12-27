@@ -66,7 +66,152 @@ namespace TerraLume
         public bool ShowAiOverview = true;
         public bool ShowPinnedBar = true;
         public bool ShowAiRail = true;
+        public bool AutoStartBackground = true;
         public string HomeCustomCss = "";
+        public Dictionary<string, string> Keybinds = CreateDefaultKeybinds();
+
+        public static void SetAutoStartBackground(bool enable)
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey rk = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    if (rk == null) return;
+                    if (enable)
+                    {
+                        string exe = System.Windows.Forms.Application.ExecutablePath;
+                        if (!string.IsNullOrEmpty(exe))
+                            rk.SetValue("TerraLume", "\"" + exe + "\" --background");
+                    }
+                    else
+                    {
+                        if (rk.GetValue("TerraLume") != null)
+                            rk.DeleteValue("TerraLume", false);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static Dictionary<string, string> CreateDefaultKeybinds()
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            d["open_browser"] = "Win+W";
+            d["new_tab"] = "F1";
+            d["close_tab"] = "F2";
+            d["next_tab"] = "Ctrl+D";
+            d["prev_tab"] = "Ctrl+A";
+            d["open_home"] = "Ctrl+Esc";
+            d["open_settings"] = "Ctrl+I";
+            d["reload"] = "F5";
+            d["back"] = "Ctrl+Left";
+            d["forward"] = "Ctrl+Right";
+            d["media_play"] = "Ctrl+Up";
+            d["media_mute"] = "Ctrl+Down";
+            return d;
+        }
+
+        public void ResetKeybinds()
+        {
+            Keybinds = CreateDefaultKeybinds();
+        }
+
+        public string GetBind(string id)
+        {
+            if (string.IsNullOrEmpty(id)) return "";
+            if (Keybinds != null)
+            {
+                string val;
+                if (Keybinds.TryGetValue(id, out val))
+                    return val ?? "";
+            }
+            Dictionary<string, string> defs = CreateDefaultKeybinds();
+            string dv;
+            return defs.TryGetValue(id, out dv) ? dv : "";
+        }
+
+        public void SetBind(string id, string combo)
+        {
+            if (string.IsNullOrEmpty(id)) return;
+            if (Keybinds == null) Keybinds = CreateDefaultKeybinds();
+            Keybinds[id] = ClampStr(combo, 40);
+        }
+
+        public bool MatchesBind(string id, System.Windows.Forms.Keys keyData)
+        {
+            bool ctrl = (keyData & System.Windows.Forms.Keys.Control) != 0;
+            bool alt = (keyData & System.Windows.Forms.Keys.Alt) != 0;
+            bool shift = (keyData & System.Windows.Forms.Keys.Shift) != 0;
+            System.Windows.Forms.Keys main = keyData & System.Windows.Forms.Keys.KeyCode;
+            return MatchesBindEvent(id, ctrl, alt, shift, false, main);
+        }
+
+        public bool MatchesBindEvent(string id, bool ctrl, bool alt, bool shift, bool win, System.Windows.Forms.Keys mainKey)
+        {
+            string combo = GetBind(id);
+            if (string.IsNullOrEmpty(combo)) return false;
+            bool bc, ba, bs, bw;
+            System.Windows.Forms.Keys bk;
+            if (!TryParseBindParts(combo, out bc, out ba, out bs, out bw, out bk)) return false;
+            return bc == ctrl && ba == alt && bs == shift && bw == win && bk == mainKey;
+        }
+
+        public static bool TryParseBind(string combo, out System.Windows.Forms.Keys keyData)
+        {
+            keyData = System.Windows.Forms.Keys.None;
+            bool bc, ba, bs, bw;
+            System.Windows.Forms.Keys main;
+            if (!TryParseBindParts(combo, out bc, out ba, out bs, out bw, out main)) return false;
+            if (bw) return false;
+            keyData = main
+                | (bc ? System.Windows.Forms.Keys.Control : System.Windows.Forms.Keys.None)
+                | (ba ? System.Windows.Forms.Keys.Alt : System.Windows.Forms.Keys.None)
+                | (bs ? System.Windows.Forms.Keys.Shift : System.Windows.Forms.Keys.None);
+            return true;
+        }
+
+        public static bool TryParseBindParts(string combo, out bool ctrl, out bool alt, out bool shift, out bool win, out System.Windows.Forms.Keys mainKey)
+        {
+            ctrl = false; alt = false; shift = false; win = false;
+            mainKey = System.Windows.Forms.Keys.None;
+            if (string.IsNullOrEmpty(combo)) return false;
+            string[] parts = combo.Split(new char[] { '+' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return false;
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string p = parts[i].Trim();
+                string pl = p.ToLowerInvariant();
+                if (pl == "ctrl" || pl == "control") ctrl = true;
+                else if (pl == "alt") alt = true;
+                else if (pl == "shift") shift = true;
+                else if (pl == "win" || pl == "meta" || pl == "super") win = true;
+                else if (pl == "esc" || pl == "escape") mainKey = System.Windows.Forms.Keys.Escape;
+                else if (p == ",") mainKey = System.Windows.Forms.Keys.Oemcomma;
+                else if (p == ".") mainKey = System.Windows.Forms.Keys.OemPeriod;
+                else if (p == "-") mainKey = System.Windows.Forms.Keys.OemMinus;
+                else if (p == "=") mainKey = System.Windows.Forms.Keys.Oemplus;
+                else if (p == ";") mainKey = System.Windows.Forms.Keys.OemSemicolon;
+                else if (p == "'") mainKey = System.Windows.Forms.Keys.OemQuotes;
+                else if (p == "/") mainKey = System.Windows.Forms.Keys.OemQuestion;
+                else if (p == "\\") mainKey = System.Windows.Forms.Keys.OemPipe;
+                else if (p == "[") mainKey = System.Windows.Forms.Keys.OemOpenBrackets;
+                else if (p == "]") mainKey = System.Windows.Forms.Keys.OemCloseBrackets;
+                else if (p == "`") mainKey = System.Windows.Forms.Keys.Oemtilde;
+                else if (p.Length == 1 && char.IsDigit(p[0]))
+                    mainKey = (System.Windows.Forms.Keys)((int)System.Windows.Forms.Keys.D0 + (p[0] - '0'));
+                else
+                {
+                    try
+                    {
+                        object k = Enum.Parse(typeof(System.Windows.Forms.Keys), p, true);
+                        mainKey = (System.Windows.Forms.Keys)k;
+                    }
+                    catch { return false; }
+                }
+            }
+            return mainKey != System.Windows.Forms.Keys.None;
+        }
 
         private static readonly string DataDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -305,7 +450,19 @@ namespace TerraLume
             if (dict.TryGetValue("show_ai_overview", out v) && v != null) ShowAiOverview = Convert.ToBoolean(v);
             if (dict.TryGetValue("show_pinned_bar", out v) && v != null) ShowPinnedBar = Convert.ToBoolean(v);
             if (dict.TryGetValue("show_ai_rail", out v) && v != null) ShowAiRail = Convert.ToBoolean(v);
+            if (dict.TryGetValue("autostart_bg", out v) && v != null) AutoStartBackground = Convert.ToBoolean(v);
             if (dict.TryGetValue("home_custom_css", out v)) HomeCustomCss = ClampStr(v, 2000);
+            Dictionary<string, object> kbDict = null;
+            if (dict.TryGetValue("keybinds", out v)) kbDict = v as Dictionary<string, object>;
+            if (kbDict != null)
+            {
+                if (Keybinds == null) Keybinds = CreateDefaultKeybinds();
+                foreach (KeyValuePair<string, object> kv in kbDict)
+                {
+                    if (!string.IsNullOrEmpty(kv.Key))
+                        Keybinds[kv.Key] = ClampStr(kv.Value, 40);
+                }
+            }
         }
 
         public static AppSettings Load()
@@ -373,7 +530,13 @@ namespace TerraLume
             dict["show_ai_overview"] = ShowAiOverview;
             dict["show_pinned_bar"] = ShowPinnedBar;
             dict["show_ai_rail"] = ShowAiRail;
+            dict["autostart_bg"] = AutoStartBackground;
             dict["home_custom_css"] = HomeCustomCss ?? "";
+            if (Keybinds == null) Keybinds = CreateDefaultKeybinds();
+            Dictionary<string, object> kbOut = new Dictionary<string, object>();
+            foreach (KeyValuePair<string, string> kv in Keybinds)
+                kbOut[kv.Key] = kv.Value ?? "";
+            dict["keybinds"] = kbOut;
             return dict;
         }
 

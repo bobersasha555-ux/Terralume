@@ -239,6 +239,26 @@ namespace TerraLume
         private static extern IntPtr DeferWindowPos(IntPtr hWinPosInfo, IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
         [DllImport("user32.dll")]
         private static extern bool EndDeferWindowPos(IntPtr hWinPosInfo);
+        private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+        private const int WH_KEYBOARD_LL = 13;
+        private const int WM_KEYDOWN_LL = 0x0100;
+        private const int WM_SYSKEYDOWN_LL = 0x0104;
+        private IntPtr _kbHookId = IntPtr.Zero;
+        private LowLevelKeyboardProc _kbHookProc;
+        private volatile bool _recordingBind;
+        private int _lastHookTick;
+        private int _lastHookVk;
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_NOZORDER = 0x0004;
@@ -253,10 +273,12 @@ namespace TerraLume
         private int _openAnimTargetY;
         private int _openAnimLiftPx;
         private bool _didInitialShowAnim;
+        private readonly bool _startBackground;
 
         public MainForm(string startArg)
         {
-            _startArg = startArg;
+            _startBackground = string.Equals((startArg ?? "").Trim(), "--background", StringComparison.OrdinalIgnoreCase);
+            _startArg = _startBackground ? null : startArg;
             _cfg = AppSettings.Load();
             Text = "Новая вкладка — " + AppName;
             BackColor = _cfg.IsDark ? Color.FromArgb(28, 29, 32) : Color.FromArgb(248, 250, 252);
@@ -264,6 +286,7 @@ namespace TerraLume
             MinimumSize = new Size(480, 360);
             StartPosition = FormStartPosition.CenterScreen;
             Opacity = 0.0;
+            if (_startBackground) ShowInTaskbar = false;
             KeyPreview = true;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
@@ -702,6 +725,7 @@ namespace TerraLume
                 try { _chatPollTimer.Stop(); _chatPollTimer.Dispose(); } catch { }
                 try { _mediaTimer.Stop(); _mediaTimer.Dispose(); } catch { }
                 try { if (_stageSnapAnimTimer != null) { _stageSnapAnimTimer.Stop(); _stageSnapAnimTimer.Dispose(); _stageSnapAnimTimer = null; } } catch { }
+                try { if (_kbHookId != IntPtr.Zero) { UnhookWindowsHookEx(_kbHookId); _kbHookId = IntPtr.Zero; } } catch { }
                 try { if (_openAnimTimer != null) { _openAnimTimer.Stop(); _openAnimTimer.Dispose(); _openAnimTimer = null; } } catch { }
                 try { _trayIcon.Visible = false; _trayIcon.Dispose(); } catch { }
                 _suggestPopup.HideNoFocus();
@@ -779,6 +803,180 @@ namespace TerraLume
             _tabStrip.SetMaximized(max);
             // При максимизации у Windows frameless окна рамка на 7-8px выходит за экран
             Padding = max ? new Padding(7, 7, 7, 7) : Padding.Empty;
+        }
+
+        private void InstallKeyboardHook()
+        {
+            if (_kbHookId != IntPtr.Zero) return;
+            try
+            {
+                _kbHookProc = KeyboardHookCallback;
+                _kbHookId = SetWindowsHookEx(WH_KEYBOARD_LL, _kbHookProc, IntPtr.Zero, 0);
+            }
+            catch { }
+        }
+
+        private bool DispatchBindAction(string id)
+        {
+            if (id == "open_browser")
+            {
+                BeginInvoke((Action)(delegate
+                {
+                    if (_closing || IsDisposed) return;
+                    RestoreExistingWindow();
+                }));
+                return true;
+            }
+            if (id == "new_tab")
+            {
+                if (!_cfg.AllowNewTabs) return false;
+                BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) AddTab(NewTabUrl, true); }));
+                return true;
+            }
+            if (id == "close_tab")
+            {
+                BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) CloseTab(_tabStrip.SelectedIndex); }));
+                return true;
+            }
+            if (id == "next_tab")
+            {
+                if (_tabs.Count <= 1) return false;
+                BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed && _tabs.Count > 1) SelectTab((_tabStrip.SelectedIndex + 1) % _tabs.Count); }));
+                return true;
+            }
+            if (id == "prev_tab")
+            {
+                if (_tabs.Count <= 1) return false;
+                BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed && _tabs.Count > 1) SelectTab((_tabStrip.SelectedIndex - 1 + _tabs.Count) % _tabs.Count); }));
+                return true;
+            }
+            if (id == "open_home")
+            {
+                BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) ShowHome(); }));
+                return true;
+            }
+            if (id == "open_settings")
+            {
+                BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) AddTab(SettingsUrl, true); }));
+                return true;
+            }
+            if (id == "focus_addr")
+            {
+                BeginInvoke((Action)(delegate
+                {
+                    if (_closing || IsDisposed) return;
+                    if (_showingHome)
+                    {
+                        if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+                            _homeView.CoreWebView2.ExecuteScriptAsync("var q=document.getElementById('hq');if(q){q.focus();q.select();}");
+                        return;
+                    }
+                    _addressBar.Focus();
+                    _addressBar.SelectAll();
+                    ShowHistoryDropdown();
+                }));
+                return true;
+            }
+            if (id == "reload")
+            {
+                BeginInvoke((Action)(delegate
+                {
+                    if (_closing || IsDisposed) return;
+                    if (_showingHome) RefreshHomeContent();
+                    else ReloadTab(CurrentTab());
+                }));
+                return true;
+            }
+            if (id == "back")
+            {
+                BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) GoBackTab(CurrentTab()); }));
+                return true;
+            }
+            if (id == "forward")
+            {
+                BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) GoForwardTab(CurrentTab()); }));
+                return true;
+            }
+            if (id == "media_play")
+            {
+                BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) HandleMediaCommandAsync("play_pause", 0); }));
+                return true;
+            }
+            if (id == "media_mute")
+            {
+                BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) HandleMediaCommandAsync("mute", 0); }));
+                return true;
+            }
+            return false;
+        }
+
+        private static readonly string[] HookBindOrder = new string[]
+        {
+            "open_browser", "new_tab", "close_tab", "next_tab", "prev_tab",
+            "open_home", "open_settings", "reload",
+            "back", "forward", "media_play", "media_mute"
+        };
+
+        private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            try
+            {
+                if (nCode >= 0 && (wParam == (IntPtr)WM_KEYDOWN_LL || wParam == (IntPtr)WM_SYSKEYDOWN_LL)
+                    && !_closing && !IsDisposed && IsHandleCreated && !_recordingBind)
+                {
+                    int vk = Marshal.ReadInt32(lParam);
+                    if (vk != (int)Keys.ControlKey && vk != (int)Keys.LControlKey && vk != (int)Keys.RControlKey
+                        && vk != (int)Keys.Menu && vk != (int)Keys.LMenu && vk != (int)Keys.RMenu
+                        && vk != (int)Keys.ShiftKey && vk != (int)Keys.LShiftKey && vk != (int)Keys.RShiftKey
+                        && vk != (int)Keys.LWin && vk != (int)Keys.RWin)
+                    {
+                        bool ctrl = (GetAsyncKeyState((int)Keys.ControlKey) & 0x8000) != 0;
+                        bool alt = (GetAsyncKeyState((int)Keys.Menu) & 0x8000) != 0;
+                        bool shift = (GetAsyncKeyState((int)Keys.ShiftKey) & 0x8000) != 0;
+                        bool win = (GetAsyncKeyState((int)Keys.LWin) & 0x8000) != 0 || (GetAsyncKeyState((int)Keys.RWin) & 0x8000) != 0;
+                        Keys mainKey = (Keys)vk;
+
+                        // Глобальный бинд «Открыть браузер» (по умолчанию Win+T) работает из любого окна
+                        if (_cfg.MatchesBindEvent("open_browser", ctrl, alt, shift, win, mainKey))
+                        {
+                            int now = Environment.TickCount;
+                            if (vk != _lastHookVk || unchecked(now - _lastHookTick) > 120)
+                            {
+                                _lastHookVk = vk;
+                                _lastHookTick = now;
+                                DispatchBindAction("open_browser");
+                            }
+                            return (IntPtr)1;
+                        }
+
+                        // Все остальные бинды работают независимо от того, какая вкладка или поле ввода в фокусе
+                        if (!_showingWelcome && GetForegroundWindow() == Handle)
+                        {
+                            for (int i = 1; i < HookBindOrder.Length; i++)
+                            {
+                                string bid = HookBindOrder[i];
+                                if (_cfg.MatchesBindEvent(bid, ctrl, alt, shift, win, mainKey))
+                                {
+                                    int now = Environment.TickCount;
+                                    if (vk != _lastHookVk || unchecked(now - _lastHookTick) > 80)
+                                    {
+                                        _lastHookVk = vk;
+                                        _lastHookTick = now;
+                                        if (DispatchBindAction(bid))
+                                            return (IntPtr)1;
+                                    }
+                                    else
+                                    {
+                                        return (IntPtr)1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return CallNextHookEx(_kbHookId, nCode, wParam, lParam);
         }
 
         private void ToggleFullscreen()
@@ -903,6 +1101,7 @@ namespace TerraLume
         {
             base.OnHandleCreated(e);
             Program.SaveMainHwnd(Handle);
+            InstallKeyboardHook();
             try
             {
                 int pref = DWMWCP_ROUND;
@@ -916,7 +1115,7 @@ namespace TerraLume
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            if (!_didInitialShowAnim)
+            if (!_didInitialShowAnim && !_startBackground)
             {
                 _didInitialShowAnim = true;
                 StartSmoothOpenAnim(0.0, 300, WindowState == FormWindowState.Normal ? 18 : 0);
@@ -991,8 +1190,9 @@ namespace TerraLume
         {
             try
             {
-                bool wasHiddenOrMin = !Visible || WindowState == FormWindowState.Minimized;
+                bool wasHiddenOrMin = !Visible || !ShowInTaskbar || WindowState == FormWindowState.Minimized;
                 if (wasHiddenOrMin) Opacity = 0.25;
+                if (!ShowInTaskbar) ShowInTaskbar = true;
                 if (!Visible) Show();
                 if (WindowState == FormWindowState.Minimized)
                     WindowState = FormWindowState.Normal;
@@ -1131,6 +1331,12 @@ namespace TerraLume
             SearchEngine.WarmUp();
             ProxyGeneratorClient.WarmUpInBackground();
             AutoUpdater.CheckInBackground(this, false);
+            AppSettings.SetAutoStartBackground(_cfg.AutoStartBackground);
+            if (_startBackground)
+            {
+                _didInitialShowAnim = true;
+                Hide();
+            }
             try
             {
                 string userData = Path.Combine(
@@ -5069,6 +5275,31 @@ namespace TerraLume
                     ApplyThemeToUI(true, "custom", ctab);
                     return;
                 }
+                if (action == "bind_rec_state")
+                {
+                    object oOn;
+                    bool on = false;
+                    if (msg.TryGetValue("on", out oOn) && oOn is bool) on = (bool)oOn;
+                    _recordingBind = on;
+                    return;
+                }
+                if (action == "set_bind")
+                {
+                    object oId, oVal;
+                    if (!msg.TryGetValue("id", out oId)) return;
+                    string bid = Convert.ToString(oId) ?? "";
+                    string bval = msg.TryGetValue("value", out oVal) ? (Convert.ToString(oVal) ?? "") : "";
+                    _cfg.SetBind(bid, bval);
+                    _cfg.Save();
+                    return;
+                }
+                if (action == "reset_binds")
+                {
+                    _cfg.ResetKeybinds();
+                    _cfg.Save();
+                    ApplyThemeToUI(true, "binds", ctab);
+                    return;
+                }
                 if (action == "set")
                 {
                     object keyObj;
@@ -5231,6 +5462,13 @@ namespace TerraLume
                         _cfg.AllowNewTabs = Convert.ToBoolean(valObj);
                         _cfg.Save();
                         _tabStrip.SetShowNewTabButton(_cfg.AllowNewTabs);
+                        return;
+                    }
+                    else if (key == "autostart_bg")
+                    {
+                        _cfg.AutoStartBackground = Convert.ToBoolean(valObj);
+                        _cfg.Save();
+                        AppSettings.SetAutoStartBackground(_cfg.AutoStartBackground);
                         return;
                     }
                     _cfg.Save();
@@ -5550,6 +5788,8 @@ namespace TerraLume
         {
             if (_showingWelcome)
                 return base.ProcessCmdKey(ref msg, keyData);
+            if (_recordingBind)
+                return base.ProcessCmdKey(ref msg, keyData);
             if (keyData == Keys.F11)
             {
                 ToggleFullscreen();
@@ -5574,22 +5814,20 @@ namespace TerraLume
                     UpdateAddressBar(CurrentTab(), true);
                     return true;
                 }
-                if (!_showingHome)
-                {
-                    ShowHome();
-                    return true;
-                }
                 if (_isFullscreen)
                 {
                     SetFullscreen(false);
                     return true;
                 }
-                return true;
+                return false;
             }
-            if (keyData == (Keys.Control | Keys.O)) { OpenFileInBrowser(); return true; }
-            if (keyData == (Keys.Control | Keys.T) && _cfg.AllowNewTabs) { AddTab(NewTabUrl, true); return true; }
-            if (keyData == (Keys.Control | Keys.W)) { CloseTab(_tabStrip.SelectedIndex); return true; }
-            if (keyData == (Keys.Control | Keys.L) || keyData == (Keys.Alt | Keys.D))
+            if (_cfg.MatchesBind("new_tab", keyData) && _cfg.AllowNewTabs) { AddTab(NewTabUrl, true); return true; }
+            if (_cfg.MatchesBind("close_tab", keyData)) { CloseTab(_tabStrip.SelectedIndex); return true; }
+            if (_cfg.MatchesBind("open_home", keyData)) { ShowHome(); return true; }
+            if (_cfg.MatchesBind("open_settings", keyData)) { AddTab(SettingsUrl, true); return true; }
+            if (_cfg.MatchesBind("media_play", keyData)) { HandleMediaCommandAsync("play_pause", 0); return true; }
+            if (_cfg.MatchesBind("media_mute", keyData)) { HandleMediaCommandAsync("mute", 0); return true; }
+            if (keyData == (Keys.Alt | Keys.D))
             {
                 if (_showingHome)
                 {
@@ -5602,16 +5840,16 @@ namespace TerraLume
                 ShowHistoryDropdown();
                 return true;
             }
-            if (keyData == (Keys.Control | Keys.R) || keyData == Keys.F5)
+            if (_cfg.MatchesBind("reload", keyData) || keyData == Keys.F5)
             {
                 if (_showingHome) { RefreshHomeContent(); return true; }
                 ReloadTab(CurrentTab());
                 return true;
             }
-            if (keyData == (Keys.Alt | Keys.Left)) { GoBackTab(CurrentTab()); return true; }
-            if (keyData == (Keys.Alt | Keys.Right)) { GoForwardTab(CurrentTab()); return true; }
-            if (keyData == (Keys.Control | Keys.Tab) && _tabs.Count > 1) { SelectTab((_tabStrip.SelectedIndex + 1) % _tabs.Count); return true; }
-            if (keyData == (Keys.Control | Keys.Shift | Keys.Tab) && _tabs.Count > 1) { SelectTab((_tabStrip.SelectedIndex - 1 + _tabs.Count) % _tabs.Count); return true; }
+            if (_cfg.MatchesBind("back", keyData)) { GoBackTab(CurrentTab()); return true; }
+            if (_cfg.MatchesBind("forward", keyData)) { GoForwardTab(CurrentTab()); return true; }
+            if (_cfg.MatchesBind("next_tab", keyData) && _tabs.Count > 1) { SelectTab((_tabStrip.SelectedIndex + 1) % _tabs.Count); return true; }
+            if (_cfg.MatchesBind("prev_tab", keyData) && _tabs.Count > 1) { SelectTab((_tabStrip.SelectedIndex - 1 + _tabs.Count) % _tabs.Count); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
         }
     }

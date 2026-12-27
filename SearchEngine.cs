@@ -4407,6 +4407,9 @@ namespace TerraLume
             bool hasWp = AppSettings.HasWallpaper();
             string wpUri = (bgStyle == "image" && hasWp) ? AppSettings.LoadWallpaperDataUri() : "";
             bool openCustom = string.Equals(initialSection, "custom", StringComparison.OrdinalIgnoreCase);
+            bool openBinds = string.Equals(initialSection, "binds", StringComparison.OrdinalIgnoreCase);
+            bool openGeneral = !openCustom && !openBinds;
+            string initSecStr = openBinds ? "binds" : (openCustom ? "custom" : "general");
             string cTab = string.IsNullOrEmpty(initialCustomTab) ? "themes" : initialCustomTab.ToLowerInvariant();
             if (cTab != "themes" && cTab != "colors" && cTab != "bg" && cTab != "clock" && cTab != "widgets") cTab = "themes";
 
@@ -4594,6 +4597,13 @@ namespace TerraLume
                 + ".btn-reset:hover{background:var(--hover)}"
                 + ".btn-pri{border:none;background:var(--accent);color:#FFFFFF;padding:8px 15px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;font-family:inherit}"
                 + ".btn-pri:hover{opacity:0.9}"
+                + ".bind-grp{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:var(--muted);margin:18px 0 8px 2px}"
+                + "#sec-binds .row{flex-direction:row;align-items:center;justify-content:space-between;gap:16px}"
+                + ".bind-btn{min-width:128px;height:34px;padding:0 12px;border-radius:10px;border:1px solid var(--border);background:" + (dark ? "rgba(255,255,255,0.05)" : "#F8F9FA") + ";color:var(--fg);font-family:Consolas,\"Segoe UI\",monospace;font-size:12.5px;font-weight:600;cursor:pointer;transition:border-color .14s,background .14s,color .14s,box-shadow .14s;white-space:nowrap}"
+                + ".bind-btn:hover{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}"
+                + ".bind-btn.rec{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 20%,transparent);color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 24%,transparent)}"
+                + ".bind-btn.off{color:var(--muted);font-family:inherit;font-weight:500}"
+                + ".bind-hint{font-size:12.5px;color:var(--muted);margin:-6px 0 14px}"
                 + ".toast{position:fixed;bottom:22px;right:26px;background:var(--accent);color:#fff;padding:10px 16px;border-radius:12px;font-size:13px;font-weight:600;box-shadow:0 10px 26px rgba(0,0,0,0.3);opacity:0;transform:translateY(10px);transition:all .2s;pointer-events:none;z-index:99}"
                 + ".toast.show{opacity:1;transform:translateY(0)}"
                 + "@media(max-width:740px){.layout{grid-template-columns:1fr}.sidebar{border-right:none;border-bottom:1px solid var(--border)}.content{padding:20px 16px}}"
@@ -4601,19 +4611,22 @@ namespace TerraLume
                 + "<div class=\"layout\">"
                 + "<aside class=\"sidebar\">"
                 + "<div class=\"side-title\">Настройки</div>"
-                + "<button class=\"nav-item" + (openCustom ? "" : " active") + "\" id=\"nav-general\" type=\"button\" onclick=\"showSec('general')\">Основные настройки</button>"
+                + "<button class=\"nav-item" + (openGeneral ? " active" : "") + "\" id=\"nav-general\" type=\"button\" onclick=\"showSec('general')\">Основные настройки</button>"
                 + "<button class=\"nav-item" + (openCustom ? " active" : "") + "\" id=\"nav-custom\" type=\"button\" onclick=\"showSec('custom')\">Кастомизация</button>"
+                + "<button class=\"nav-item" + (openBinds ? " active" : "") + "\" id=\"nav-binds\" type=\"button\" onclick=\"showSec('binds')\">Бинды</button>"
                 + "</aside>"
                 + "<main class=\"content\">"
-                + "<section class=\"sec" + (openCustom ? "" : " active") + "\" id=\"sec-general\">"
+                + "<section class=\"sec" + (openGeneral ? " active" : "") + "\" id=\"sec-general\">"
                 + "<div class=\"page-hd\"><h1 class=\"page-h\">Основные настройки</h1></div>"
                 + "<div class=\"card\">"
                 + "<div class=\"row\"><div><div class=\"row-title\">Тема оформления</div><div class=\"row-desc\">" + Esc(sysThemeDesc) + "</div></div>"
                 + themeSegHtml + "</div>"
                 + "<div class=\"row\"><div><div class=\"row-title\">Режим ячеек</div><div class=\"row-desc\">Показывать сайты, картинки, видео и покупки одновременно в 4 колонках</div></div>"
                 + "<label class=\"switch\"><input type=\"checkbox\"" + (searchCellMode ? " checked" : "") + " onchange=\"setOpt('search_cell_mode',this.checked)\"><span class=\"slider\"></span></label></div>"
-                + "<div class=\"row\"><div><div class=\"row-title\">Включить новые вкладки</div><div class=\"row-desc\">Кнопка «+» во вкладках и создание через Ctrl+T</div></div>"
+                + "<div class=\"row\"><div><div class=\"row-title\">Включить новые вкладки</div><div class=\"row-desc\">Кнопка «+» во вкладках и создание через F1</div></div>"
                 + "<label class=\"switch\"><input type=\"checkbox\"" + (allowNewTabs ? " checked" : "") + " onchange=\"setOpt('allow_new_tabs',this.checked)\"><span class=\"slider\"></span></label></div>"
+                + "<div class=\"row\"><div><div class=\"row-title\">Автозапуск в фоне (для Win+W)</div><div class=\"row-desc\">Запускать скрыто при входе в Windows, чтобы Win+W сразу открывал браузер</div></div>"
+                + "<label class=\"switch\"><input type=\"checkbox\"" + (cfg.AutoStartBackground ? " checked" : "") + " onchange=\"setOpt('autostart_bg',this.checked)\"><span class=\"slider\"></span></label></div>"
                 + "<div class=\"row\"><div><div class=\"row-title\">Версия TerraLume</div><div class=\"row-desc\">Текущая версия: v" + Esc(AutoUpdater.CurrentVersion) + "</div></div>"
                 + "<button type=\"button\" class=\"btn-reset\" onclick=\"sendMsg({action:'check_update'})\">Проверить обновления</button></div>"
                 + "</div></section>"
@@ -4774,6 +4787,35 @@ namespace TerraLume
                 + (showShortcuts ? "<div class=\"pv-scs\"><div class=\"pv-sc\"></div><div class=\"pv-sc\"></div><div class=\"pv-sc\"></div><div class=\"pv-sc\"></div></div>" : "")
                 + "</div></div>"
                 + "</div>"
+                + "</section>"
+                + "<section class=\"sec" + (openBinds ? " active" : "") + "\" id=\"sec-binds\">"
+                + "<div class=\"page-hd\"><h1 class=\"page-h\">Бинды</h1>"
+                + "<div class=\"hd-acts\"><button type=\"button\" class=\"btn-reset\" onclick=\"resetBinds()\">Сбросить бинды</button></div></div>"
+                + "<p class=\"bind-hint\">Нажмите на сочетание клавиш и задайте новое. Backspace/Delete — отключить бинд, Escape — отмена.</p>"
+                + "<div class=\"bind-grp\">Браузер</div>"
+                + "<div class=\"card\">"
+                + RenderBindRow("open_browser", "Открыть браузер", "Развернуть и показать окно из любого приложения", cfg.GetBind("open_browser"))
+                + "</div>"
+                + "<div class=\"bind-grp\">Вкладки и окна</div>"
+                + "<div class=\"card\">"
+                + RenderBindRow("new_tab", "Новая вкладка", "Создать новую вкладку", cfg.GetBind("new_tab"))
+                + RenderBindRow("close_tab", "Закрыть вкладку", "Закрыть текущую вкладку", cfg.GetBind("close_tab"))
+                + RenderBindRow("next_tab", "Следующая вкладка", "Переключиться вправо", cfg.GetBind("next_tab"))
+                + RenderBindRow("prev_tab", "Предыдущая вкладка", "Переключиться влево", cfg.GetBind("prev_tab"))
+                + RenderBindRow("open_home", "Главная страница", "Вернуться на главную", cfg.GetBind("open_home"))
+                + RenderBindRow("open_settings", "Настройки", "Открыть вкладку настроек", cfg.GetBind("open_settings"))
+                + "</div>"
+                + "<div class=\"bind-grp\">Навигация</div>"
+                + "<div class=\"card\">"
+                + RenderBindRow("reload", "Обновить страницу", "Перезагрузить текущую вкладку", cfg.GetBind("reload"))
+                + RenderBindRow("back", "Назад", "Предыдущая страница", cfg.GetBind("back"))
+                + RenderBindRow("forward", "Вперёд", "Следующая страница", cfg.GetBind("forward"))
+                + "</div>"
+                + "<div class=\"bind-grp\">Плеер</div>"
+                + "<div class=\"card\">"
+                + RenderBindRow("media_play", "Плеер: Пауза / Пуск", "Управлять активным аудио или видео", cfg.GetBind("media_play"))
+                + RenderBindRow("media_mute", "Плеер: Звук вкл / выкл", "Заглушить или вернуть звук вкладки", cfg.GetBind("media_mute"))
+                + "</div>"
                 + "</section></main></div>"
                 + "<div class=\"ut-bg\" id=\"utBg\" onclick=\"if(event.target===this)closeUtModal();\">"
                 + "<form class=\"ut-modal\" onsubmit=\"event.preventDefault();saveUt();\">"
@@ -4785,7 +4827,7 @@ namespace TerraLume
                 + "</div></form></div>"
                 + "<div class=\"toast\" id=\"toast\"></div>"
                 + "<script>"
-                + "var CUR_SEC='" + (openCustom ? "custom" : "general") + "',CUR_CTAB='" + cTab + "';"
+                + "var CUR_SEC='" + initSecStr + "',CUR_CTAB='" + cTab + "',REC_BIND=null;"
                 + "function sendMsg(obj){obj.sec=CUR_SEC;obj.ctab=CUR_CTAB;if(window.chrome&&window.chrome.webview){window.chrome.webview.postMessage(JSON.stringify(obj));}}"
                 + "function setOpt(k,v){sendMsg({action:'set',key:k,value:v});}"
                 + "function showSec(id){CUR_SEC=id;var s=document.querySelectorAll('.sec');for(var i=0;i<s.length;i++)s[i].classList.toggle('active',s[i].id==='sec-'+id);var n=document.querySelectorAll('.nav-item');for(var j=0;j<n.length;j++)n[j].classList.toggle('active',n[j].id==='nav-'+id);}"
@@ -4794,9 +4836,23 @@ namespace TerraLume
                 + "function closeUtModal(){var m=document.getElementById('utBg');if(m)m.classList.remove('open');}"
                 + "function saveUt(){var i=document.getElementById('utName');var v=i?(i.value||'').trim():'';if(!v)v='Моя тема';closeUtModal();sendMsg({action:'save_user_theme',name:v});}"
                 + "function showToast(msg){var t=document.getElementById('toast');if(!t)return;t.textContent=msg;t.classList.add('show');setTimeout(function(){t.classList.remove('show');},2200);}"
-                + "document.addEventListener('keydown',function(e){if(e.key==='Escape')closeUtModal();});"
+                + "function formatKeyEvent(e){var k=e.key;if(k==='Control'||k==='Shift'||k==='Alt'||k==='Meta')return null;var parts=[];if(e.ctrlKey)parts.push('Ctrl');if(e.altKey)parts.push('Alt');if(e.shiftKey)parts.push('Shift');if(e.metaKey)parts.push('Win');var c=e.code||'';var main='';if(c.indexOf('Key')===0&&c.length===4)main=c.charAt(3).toUpperCase();else if(c.indexOf('Digit')===0&&c.length===6)main=c.charAt(5);else if(/^F([1-9]|1[0-2])$/.test(k))main=k;else if(k==='Escape')main='Esc';else if(k==='Tab')main='Tab';else if(k==='Home')main='Home';else if(k==='End')main='End';else if(k==='Insert')main='Insert';else if(k==='PageUp')main='PageUp';else if(k==='PageDown')main='PageDown';else if(k==='ArrowLeft')main='Left';else if(k==='ArrowRight')main='Right';else if(k==='ArrowUp')main='Up';else if(k==='ArrowDown')main='Down';else if(k===' ')main='Space';else if(k==='Enter')main='Enter';else if(c==='Comma')main=',';else if(c==='Period')main='.';else if(c==='Minus')main='-';else if(c==='Equal')main='=';else if(c==='Semicolon')main=';';else if(c==='Quote')main=\"'\";else if(c==='Slash')main='/';else if(c==='Backslash')main='\\\\';else if(c==='BracketLeft')main='[';else if(c==='BracketRight')main=']';else if(c==='Backquote')main='`';if(!main)return null;var isFn=/^F([1-9]|1[0-2])$/.test(main);if(!isFn&&parts.length===0&&main!=='Home'&&main!=='End'&&main!=='Insert'&&main!=='PageUp'&&main!=='PageDown')return null;parts.push(main);return parts.join('+');}"
+                + "function setRecState(on){sendMsg({action:'bind_rec_state',on:!!on});}"
+                + "function startBindRec(btn){if(REC_BIND&&REC_BIND!==btn){setBindBtnText(REC_BIND,REC_BIND.getAttribute('data-val')||'');REC_BIND.classList.remove('rec');}if(REC_BIND===btn){setBindBtnText(btn,btn.getAttribute('data-val')||'');btn.classList.remove('rec');REC_BIND=null;setRecState(false);return;}REC_BIND=btn;btn.classList.remove('off');btn.classList.add('rec');btn.textContent='Нажмите клавиши…';setRecState(true);}"
+                + "function setBindBtnText(btn,val){btn.setAttribute('data-val',val||'');if(!val){btn.textContent='Отключено';btn.classList.add('off');}else{btn.textContent=val;btn.classList.remove('off');}}"
+                + "function resetBinds(){if(REC_BIND){REC_BIND.classList.remove('rec');REC_BIND=null;setRecState(false);}sendMsg({action:'reset_binds'});}"
+                + "document.addEventListener('keydown',function(e){if(REC_BIND){e.preventDefault();e.stopPropagation();if(e.key==='Escape'&&!e.ctrlKey&&!e.altKey&&!e.shiftKey&&!e.metaKey){setBindBtnText(REC_BIND,REC_BIND.getAttribute('data-val')||'');REC_BIND.classList.remove('rec');REC_BIND=null;setRecState(false);return;}if(e.key==='Backspace'||e.key==='Delete'){var cid=REC_BIND.getAttribute('data-bind');setBindBtnText(REC_BIND,'');REC_BIND.classList.remove('rec');REC_BIND=null;setRecState(false);sendMsg({action:'set_bind',id:cid,value:''});showToast('Бинд отключён');return;}var combo=formatKeyEvent(e);if(!combo)return;var id=REC_BIND.getAttribute('data-bind');var btns=document.querySelectorAll('.bind-btn');for(var i=0;i<btns.length;i++){var b=btns[i];if(b!==REC_BIND&&(b.getAttribute('data-val')||'').toLowerCase()===combo.toLowerCase()){showToast('Уже занято: '+(b.getAttribute('data-title')||'другим действием'));return;}}setBindBtnText(REC_BIND,combo);REC_BIND.classList.remove('rec');REC_BIND=null;setRecState(false);sendMsg({action:'set_bind',id:id,value:combo});showToast('Сохранено: '+combo);return;}if(e.key==='Escape')closeUtModal();},true);"
                 + "</script>" + livePvJs + "</body></html>";
         }
+        private static string RenderBindRow(string id, string title, string desc, string val)
+        {
+            string v = val ?? "";
+            string disp = string.IsNullOrEmpty(v) ? "Отключено" : v;
+            string offCls = string.IsNullOrEmpty(v) ? " off" : "";
+            return "<div class=\"row\"><div><div class=\"row-title\">" + Esc(title) + "</div><div class=\"row-desc\">" + Esc(desc) + "</div></div>"
+                + "<button type=\"button\" class=\"bind-btn" + offCls + "\" data-bind=\"" + Esc(id) + "\" data-title=\"" + Esc(title) + "\" data-val=\"" + Esc(v) + "\" onclick=\"startBindRec(this)\">" + Esc(disp) + "</button></div>";
+        }
+
         public static string RenderLoadingHtml(string query)
         {
             return RenderLoadingHtml(query, new AppSettings());
