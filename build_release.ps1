@@ -1,7 +1,7 @@
 ﻿param(
     [string]$Version = "",
     [string]$Notes = "Обновление TerraLume.",
-    [string]$DownloadUrl = "https://github.com/bobersasha555-ux/Terralume/releases/latest/download/TerraLumeSetup.exe",
+    [string]$DownloadUrl = "https://github.com/bobersasha555-ux/Terralume/releases/download/Terralume/TerraLumeSetup.exe",
     [string]$OutDir = "",
     [switch]$NoDesktopCopy
 )

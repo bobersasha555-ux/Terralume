@@ -24,7 +24,7 @@ namespace TerraLume
         public const string CurrentVersion = "0.1";
         // Укажите публичный HTTPS URL файла version.json (например, GitHub Releases),
         // чтобы все установленные клиенты автоматически получали обновления при новом релизе.
-        public const string DefaultUpdateUrl = "https://github.com/bobersasha555-ux/Terralume/releases/latest/download/version.json";
+        public const string DefaultUpdateUrl = "https://github.com/bobersasha555-ux/Terralume/releases/download/Terralume/version.json";
 
         private static readonly string UrlOverrideFile = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -132,7 +132,9 @@ namespace TerraLume
             try
             {
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                long ts = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalSeconds;
+                string reqUrl = url + (url.IndexOf('?') >= 0 ? "&t=" : "?t=") + ts;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(reqUrl);
                 req.Method = "GET";
                 req.Proxy = null;
                 req.Timeout = 5000;
