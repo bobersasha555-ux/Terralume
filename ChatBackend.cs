@@ -20,16 +20,34 @@ namespace TerraLume
     {
         public string Username;
         public string DisplayName;
+        public string AvatarUrl = "";
     }
 
     internal static class ChatBackend
     {
         public const string SupabaseUrl = "https://qnpxpphqsrwooamplswu.supabase.co";
         public const string PublishableKey = "sb_publishable_Elg7ODH8U9FePFpxoptfKQ_W7DAnECo";
+        private static bool _avatarColAvailable = true;
 
         static ChatBackend()
         {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+        }
+
+        private static bool IsMissingAvatarColError(WebException wex)
+        {
+            try
+            {
+                if (wex == null || wex.Response == null) return false;
+                HttpWebResponse hr = wex.Response as HttpWebResponse;
+                if (hr == null || (int)hr.StatusCode != 400) return false;
+                using (StreamReader sr = new StreamReader(hr.GetResponseStream(), Encoding.UTF8))
+                {
+                    string body = sr.ReadToEnd();
+                    return body != null && body.IndexOf("avatar_url", StringComparison.OrdinalIgnoreCase) >= 0;
+                }
+            }
+            catch { return false; }
         }
 
         private static HttpWebRequest CreateReq(string pathAndQuery, string method)
@@ -50,102 +68,160 @@ namespace TerraLume
 
         public static bool RegisterOrTouchUser(string username, string displayName)
         {
+            return RegisterOrTouchUser(username, displayName, "");
+        }
+
+        public static bool RegisterOrTouchUser(string username, string displayName, string avatarUrl)
+        {
             string u = AuthService.NormalizeUsername(username);
             if (!AuthService.IsValidUsername(u)) return false;
-            try
-            {
-                string name = (displayName ?? u).Trim();
-                if (name.Length > 48) name = name.Substring(0, 48);
-                JavaScriptSerializer js = new JavaScriptSerializer();
-                Dictionary<string, string> body = new Dictionary<string, string>();
-                body["username"] = u;
-                body["display_name"] = name;
-                body["last_seen_at"] = DateTime.UtcNow.ToString("o");
-                byte[] bytes = Encoding.UTF8.GetBytes(js.Serialize(body));
+            string name = (displayName ?? u).Trim();
+            if (name.Length > 48) name = name.Substring(0, 48);
+            string av = (avatarUrl ?? "").Trim();
+            if (av.Length > 26000) av = "";
 
-                HttpWebRequest req = CreateReq("/rest/v1/tl_users?on_conflict=username", "POST");
-                req.ContentType = "application/json";
-                req.Headers.Add("Prefer", "resolution=merge-duplicates,return=minimal");
-                req.ContentLength = bytes.Length;
-                using (Stream st = req.GetRequestStream())
-                    st.Write(bytes, 0, bytes.Length);
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                bool sendAv = (_avatarColAvailable && attempt == 0 && !string.IsNullOrEmpty(av));
+                try
                 {
-                    return (int)resp.StatusCode >= 200 && (int)resp.StatusCode < 300;
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, string> body = new Dictionary<string, string>();
+                    body["username"] = u;
+                    body["display_name"] = name;
+                    body["last_seen_at"] = DateTime.UtcNow.ToString("o");
+                    if (sendAv) body["avatar_url"] = av;
+                    byte[] bytes = Encoding.UTF8.GetBytes(js.Serialize(body));
+
+                    HttpWebRequest req = CreateReq("/rest/v1/tl_users?on_conflict=username", "POST");
+                    req.ContentType = "application/json";
+                    req.Headers.Add("Prefer", "resolution=merge-duplicates,return=minimal");
+                    req.ContentLength = bytes.Length;
+                    using (Stream st = req.GetRequestStream())
+                        st.Write(bytes, 0, bytes.Length);
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    {
+                        return (int)resp.StatusCode >= 200 && (int)resp.StatusCode < 300;
+                    }
+                }
+                catch (WebException wex)
+                {
+                    if (sendAv && IsMissingAvatarColError(wex))
+                    {
+                        _avatarColAvailable = false;
+                        continue;
+                    }
+                    return false;
+                }
+                catch
+                {
+                    return false;
                 }
             }
-            catch
-            {
-                return false;
-            }
+            return false;
         }
 
         public static OnlineUser GetUser(string username)
         {
             string u = AuthService.NormalizeUsername(username);
             if (!AuthService.IsValidUsername(u)) return null;
-            try
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                string path = "/rest/v1/tl_users?username=eq." + Uri.EscapeDataString(u) + "&select=username,display_name&limit=1";
-                HttpWebRequest req = CreateReq(path, "GET");
-                string json;
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                    json = sr.ReadToEnd();
-                JavaScriptSerializer js = new JavaScriptSerializer();
-                object[] arr = js.DeserializeObject(json) as object[];
-                if (arr == null || arr.Length == 0) return null;
-                Dictionary<string, object> d = arr[0] as Dictionary<string, object>;
-                if (d == null) return null;
-                object ou, od;
-                string uname = d.TryGetValue("username", out ou) ? Convert.ToString(ou) : "";
-                if (string.IsNullOrEmpty(uname)) return null;
-                string dname = d.TryGetValue("display_name", out od) ? (Convert.ToString(od) ?? "").Trim() : "";
-                return new OnlineUser { Username = uname, DisplayName = string.IsNullOrEmpty(dname) ? uname : dname };
+                bool wantAv = (_avatarColAvailable && attempt == 0);
+                try
+                {
+                    string sel = wantAv ? "username,display_name,avatar_url" : "username,display_name";
+                    string path = "/rest/v1/tl_users?username=eq." + Uri.EscapeDataString(u) + "&select=" + sel + "&limit=1";
+                    HttpWebRequest req = CreateReq(path, "GET");
+                    string json;
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        json = sr.ReadToEnd();
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    object[] arr = js.DeserializeObject(json) as object[];
+                    if (arr == null || arr.Length == 0) return null;
+                    Dictionary<string, object> d = arr[0] as Dictionary<string, object>;
+                    if (d == null) return null;
+                    object ou, od, oa;
+                    string uname = d.TryGetValue("username", out ou) ? Convert.ToString(ou) : "";
+                    if (string.IsNullOrEmpty(uname)) return null;
+                    string dname = d.TryGetValue("display_name", out od) ? (Convert.ToString(od) ?? "").Trim() : "";
+                    string av = (wantAv && d.TryGetValue("avatar_url", out oa) && oa != null) ? Convert.ToString(oa) : "";
+                    return new OnlineUser { Username = uname, DisplayName = string.IsNullOrEmpty(dname) ? uname : dname, AvatarUrl = av ?? "" };
+                }
+                catch (WebException wex)
+                {
+                    if (wantAv && IsMissingAvatarColError(wex)) { _avatarColAvailable = false; continue; }
+                    return null;
+                }
+                catch
+                {
+                    return null;
+                }
             }
-            catch
-            {
-                return null;
-            }
+            return null;
         }
 
         public static Dictionary<string, string> GetUsersMap(List<string> usernames)
         {
+            Dictionary<string, string> avMap;
+            return GetUsersInfo(usernames, out avMap);
+        }
+
+        public static Dictionary<string, string> GetUsersInfo(List<string> usernames, out Dictionary<string, string> avatarsMap)
+        {
             Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            avatarsMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (usernames == null || usernames.Count == 0) return map;
-            try
+            StringBuilder inList = new StringBuilder();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < usernames.Count && i < 100; i++)
             {
-                StringBuilder inList = new StringBuilder();
-                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < usernames.Count && i < 100; i++)
-                {
-                    string u = AuthService.NormalizeUsername(usernames[i]);
-                    if (!AuthService.IsValidUsername(u) || !seen.Add(u)) continue;
-                    if (inList.Length > 0) inList.Append(',');
-                    inList.Append(u);
-                }
-                if (inList.Length == 0) return map;
-                string path = "/rest/v1/tl_users?username=in.(" + Uri.EscapeDataString(inList.ToString()) + ")&select=username,display_name";
-                HttpWebRequest req = CreateReq(path, "GET");
-                string json;
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                    json = sr.ReadToEnd();
-                JavaScriptSerializer js = new JavaScriptSerializer();
-                object[] arr = js.DeserializeObject(json) as object[];
-                if (arr == null) return map;
-                for (int i = 0; i < arr.Length; i++)
-                {
-                    Dictionary<string, object> d = arr[i] as Dictionary<string, object>;
-                    if (d == null) continue;
-                    object ou, od;
-                    string uname = d.TryGetValue("username", out ou) ? Convert.ToString(ou) : "";
-                    string dname = d.TryGetValue("display_name", out od) ? (Convert.ToString(od) ?? "").Trim() : "";
-                    if (!string.IsNullOrEmpty(uname))
-                        map[uname] = string.IsNullOrEmpty(dname) ? uname : dname;
-                }
+                string u = AuthService.NormalizeUsername(usernames[i]);
+                if (!AuthService.IsValidUsername(u) || !seen.Add(u)) continue;
+                if (inList.Length > 0) inList.Append(',');
+                inList.Append(u);
             }
-            catch { }
+            if (inList.Length == 0) return map;
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                bool wantAv = (_avatarColAvailable && attempt == 0);
+                try
+                {
+                    string sel = wantAv ? "username,display_name,avatar_url" : "username,display_name";
+                    string path = "/rest/v1/tl_users?username=in.(" + Uri.EscapeDataString(inList.ToString()) + ")&select=" + sel;
+                    HttpWebRequest req = CreateReq(path, "GET");
+                    string json;
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        json = sr.ReadToEnd();
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    object[] arr = js.DeserializeObject(json) as object[];
+                    if (arr == null) return map;
+                    for (int i = 0; i < arr.Length; i++)
+                    {
+                        Dictionary<string, object> d = arr[i] as Dictionary<string, object>;
+                        if (d == null) continue;
+                        object ou, od, oa;
+                        string uname = d.TryGetValue("username", out ou) ? Convert.ToString(ou) : "";
+                        string dname = d.TryGetValue("display_name", out od) ? (Convert.ToString(od) ?? "").Trim() : "";
+                        string av = (wantAv && d.TryGetValue("avatar_url", out oa) && oa != null) ? Convert.ToString(oa) : "";
+                        if (!string.IsNullOrEmpty(uname))
+                        {
+                            map[uname] = string.IsNullOrEmpty(dname) ? uname : dname;
+                            if (!string.IsNullOrEmpty(av)) avatarsMap[uname] = av;
+                        }
+                    }
+                    return map;
+                }
+                catch (WebException wex)
+                {
+                    if (wantAv && IsMissingAvatarColError(wex)) { _avatarColAvailable = false; continue; }
+                    break;
+                }
+                catch { break; }
+            }
             return map;
         }
 
@@ -154,35 +230,48 @@ namespace TerraLume
             List<OnlineUser> list = new List<OnlineUser>();
             string q = AuthService.NormalizeUsername(query);
             if (q.Length < 1) return list;
-            try
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                string path = "/rest/v1/tl_users?username=ilike.*" + Uri.EscapeDataString(q) + "*&select=username,display_name&order=last_seen_at.desc&limit=10";
-                HttpWebRequest req = CreateReq(path, "GET");
-                string json;
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                    json = sr.ReadToEnd();
-
-                JavaScriptSerializer js = new JavaScriptSerializer();
-                object[] arr = js.DeserializeObject(json) as object[];
-                if (arr == null) return list;
-                for (int i = 0; i < arr.Length; i++)
+                bool wantAv = (_avatarColAvailable && attempt == 0);
+                try
                 {
-                    Dictionary<string, object> d = arr[i] as Dictionary<string, object>;
-                    if (d == null) continue;
-                    object ou, od;
-                    string u = d.TryGetValue("username", out ou) ? Convert.ToString(ou) : "";
-                    if (string.IsNullOrEmpty(u)) continue;
-                    if (!string.IsNullOrEmpty(excludeMe) && string.Equals(u, excludeMe, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    list.Add(new OnlineUser
+                    string sel = wantAv ? "username,display_name,avatar_url" : "username,display_name";
+                    string path = "/rest/v1/tl_users?username=ilike.*" + Uri.EscapeDataString(q) + "*&select=" + sel + "&order=last_seen_at.desc&limit=10";
+                    HttpWebRequest req = CreateReq(path, "GET");
+                    string json;
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        json = sr.ReadToEnd();
+
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    object[] arr = js.DeserializeObject(json) as object[];
+                    if (arr == null) return list;
+                    for (int i = 0; i < arr.Length; i++)
                     {
-                        Username = u,
-                        DisplayName = d.TryGetValue("display_name", out od) ? (Convert.ToString(od) ?? u) : u
-                    });
+                        Dictionary<string, object> d = arr[i] as Dictionary<string, object>;
+                        if (d == null) continue;
+                        object ou, od, oa;
+                        string u = d.TryGetValue("username", out ou) ? Convert.ToString(ou) : "";
+                        if (string.IsNullOrEmpty(u)) continue;
+                        if (!string.IsNullOrEmpty(excludeMe) && string.Equals(u, excludeMe, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string av = (wantAv && d.TryGetValue("avatar_url", out oa) && oa != null) ? Convert.ToString(oa) : "";
+                        list.Add(new OnlineUser
+                        {
+                            Username = u,
+                            DisplayName = d.TryGetValue("display_name", out od) ? (Convert.ToString(od) ?? u) : u,
+                            AvatarUrl = av ?? ""
+                        });
+                    }
+                    return list;
                 }
+                catch (WebException wex)
+                {
+                    if (wantAv && IsMissingAvatarColError(wex)) { _avatarColAvailable = false; continue; }
+                    return list;
+                }
+                catch { return list; }
             }
-            catch { }
             return list;
         }
 

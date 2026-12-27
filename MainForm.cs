@@ -8,6 +8,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -158,6 +159,14 @@ namespace TerraLume
         private bool _vpnHover;
         private readonly ProfilePopover _profilePopover;
         private UserProfile _profile;
+        private byte[] _pendingRegAvatarBytes;
+        private UserProfile _pendingMergedProfile;
+        private string _pendingRegLogin = "";
+        private string _pendingRegEmail = "";
+        private string _pendingRegPass = "";
+        private string _pendingRegPass2 = "";
+        private string _pendingAuthFlow = "register";
+        private UserProfile _pendingLoginProf;
         private WebView2 _welcomeView;
         private bool _welcomeReady;
         private bool _showingWelcome;
@@ -400,7 +409,7 @@ namespace TerraLume
             };
             _profilePopover.AddAccountRequested += delegate
             {
-                BeginInvoke((Action)(delegate { OpenGoogleSignInWindow(true); }));
+                BeginInvoke((Action)(async delegate { await ShowWelcomeAsync(""); }));
             };
             _profilePopover.PickAvatarRequested += delegate
             {
@@ -1396,6 +1405,7 @@ namespace TerraLume
 
         private async Task ShowWelcomeAsync(string statusMsg)
         {
+            UndockMediaStage(true);
             _showingWelcome = true;
             _showingHome = false;
             DismissSuggestions();
@@ -1447,6 +1457,328 @@ namespace TerraLume
                 object oAct;
                 string act = msg.TryGetValue("action", out oAct) ? Convert.ToString(oAct) : "";
 
+                if (act == "tl_login")
+                {
+                    object oL, oP;
+                    string login = msg.TryGetValue("login", out oL) ? Convert.ToString(oL) : "";
+                    string pass = msg.TryGetValue("password", out oP) ? Convert.ToString(oP) : "";
+                    string err;
+                    UserProfile prof = AuthService.SignInLocalByLogin(login, pass, false, out err);
+                    if (prof == null)
+                    {
+                        Dictionary<string, object> er = new Dictionary<string, object>();
+                        er["type"] = "tl_auth_err";
+                        er["mode"] = "login";
+                        er["error"] = err;
+                        _welcomeView.CoreWebView2.PostWebMessageAsJson(js.Serialize(er));
+                        return;
+                    }
+                    if (!AuthService.IsValidEmail(prof.Email))
+                    {
+                        Dictionary<string, object> er = new Dictionary<string, object>();
+                        er["type"] = "tl_auth_err";
+                        er["mode"] = "login";
+                        er["error"] = "К этому аккаунту не привязана почта для подтверждения входа.";
+                        _welcomeView.CoreWebView2.PostWebMessageAsJson(js.Serialize(er));
+                        return;
+                    }
+                    _pendingAuthFlow = "login";
+                    _pendingLoginProf = prof;
+                    _pendingRegEmail = prof.Email.Trim().ToLowerInvariant();
+                    string loginEmail = _pendingRegEmail;
+                    Task.Factory.StartNew(delegate
+                    {
+                        string sendErr;
+                        bool sent = EmailOtpService.SendCode(loginEmail, out sendErr);
+                        BeginInvoke((Action)(delegate
+                        {
+                            if (_closing || IsDisposed || !_welcomeReady || _welcomeView == null || _welcomeView.IsDisposed) return;
+                            JavaScriptSerializer jsUi = new JavaScriptSerializer();
+                            if (sent)
+                            {
+                                Dictionary<string, object> vn = new Dictionary<string, object>();
+                                vn["type"] = "tl_verify_needed";
+                                vn["flow"] = "login";
+                                vn["email"] = loginEmail;
+                                _welcomeView.CoreWebView2.PostWebMessageAsJson(jsUi.Serialize(vn));
+                            }
+                            else
+                            {
+                                Dictionary<string, object> er = new Dictionary<string, object>();
+                                er["type"] = "tl_auth_err";
+                                er["mode"] = "login";
+                                er["error"] = sendErr;
+                                _welcomeView.CoreWebView2.PostWebMessageAsJson(jsUi.Serialize(er));
+                            }
+                        }));
+                    });
+                    return;
+                }
+                if (act == "pick_reg_avatar")
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        try
+                        {
+                            using (OpenFileDialog ofd = new OpenFileDialog())
+                            {
+                                ofd.Title = "Выбрать аватарку";
+                                ofd.Filter = "Изображения|*.png;*.jpg;*.jpeg;*.webp;*.bmp";
+                                if (ofd.ShowDialog(this) != DialogResult.OK) return;
+                                byte[] raw = File.ReadAllBytes(ofd.FileName);
+                                if (raw == null || raw.Length < 32) return;
+                                // Сжимаем до 256×256 JPEG для быстрого превью и анимации
+                                try
+                                {
+                                    using (MemoryStream inMs = new MemoryStream(raw))
+                                    using (Image src = Image.FromStream(inMs))
+                                    using (Bitmap bmp = new Bitmap(256, 256))
+                                    using (Graphics g = Graphics.FromImage(bmp))
+                                    using (MemoryStream outMs = new MemoryStream())
+                                    {
+                                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                                        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                                        g.Clear(Color.White);
+                                        float scale = Math.Max(256f / src.Width, 256f / src.Height);
+                                        float dw = src.Width * scale, dh = src.Height * scale;
+                                        g.DrawImage(src, (256f - dw) / 2f, (256f - dh) / 2f, dw, dh);
+                                        ImageCodecInfo jpg = GetJpegCodec();
+                                        if (jpg != null)
+                                        {
+                                            EncoderParameters ep = new EncoderParameters(1);
+                                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 88L);
+                                            bmp.Save(outMs, jpg, ep);
+                                        }
+                                        else
+                                        {
+                                            bmp.Save(outMs, ImageFormat.Png);
+                                        }
+                                        _pendingRegAvatarBytes = outMs.ToArray();
+                                    }
+                                }
+                                catch
+                                {
+                                    _pendingRegAvatarBytes = raw;
+                                }
+                                if (_welcomeReady && _welcomeView != null && !_welcomeView.IsDisposed)
+                                {
+                                    Dictionary<string, object> ap = new Dictionary<string, object>();
+                                    ap["type"] = "tl_reg_avatar";
+                                    ap["dataUri"] = "data:image/jpeg;base64," + Convert.ToBase64String(_pendingRegAvatarBytes);
+                                    _welcomeView.CoreWebView2.PostWebMessageAsJson(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(ap));
+                                }
+                            }
+                        }
+                        catch { }
+                    }));
+                    return;
+                }
+                if (act == "clear_reg_avatar")
+                {
+                    _pendingRegAvatarBytes = null;
+                    return;
+                }
+                if (act == "tl_register")
+                {
+                    object oL, oE, oP, oP2;
+                    string login = msg.TryGetValue("login", out oL) ? Convert.ToString(oL) : "";
+                    string email = msg.TryGetValue("email", out oE) ? Convert.ToString(oE) : "";
+                    string pass = msg.TryGetValue("password", out oP) ? Convert.ToString(oP) : "";
+                    string pass2 = msg.TryGetValue("password2", out oP2) ? Convert.ToString(oP2) : "";
+                    string vErr = "";
+                    string cleanLogin = (login ?? "").Trim().TrimStart('@');
+                    string cleanEmail = (email ?? "").Trim().ToLowerInvariant();
+                    if (!AuthService.IsValidLogin(cleanLogin))
+                        vErr = "Логин: от 3 до 10 символов (латиница, цифры, точка или _).";
+                    else if (string.IsNullOrEmpty(cleanEmail))
+                        vErr = "Введите почту.";
+                    else if (!AuthService.IsValidEmail(cleanEmail))
+                        vErr = "Введите корректную почту.";
+                    else if (string.IsNullOrEmpty(pass) || pass.Length < 4)
+                        vErr = "Пароль должен содержать минимум 4 символа.";
+                    else if (!string.Equals(pass, pass2, StringComparison.Ordinal))
+                        vErr = "Пароли не совпадают.";
+                    else if (AuthService.IsLoginTaken(cleanLogin))
+                        vErr = "Этот логин уже занят. Выберите другой.";
+
+                    if (!string.IsNullOrEmpty(vErr))
+                    {
+                        Dictionary<string, object> er = new Dictionary<string, object>();
+                        er["type"] = "tl_auth_err";
+                        er["mode"] = "register";
+                        er["error"] = vErr;
+                        _welcomeView.CoreWebView2.PostWebMessageAsJson(js.Serialize(er));
+                        return;
+                    }
+
+                    // Сохраняем данные регистрации и СНАЧАЛА отправляем 6-значный код на почту (до объединения!)
+                    _pendingAuthFlow = "register";
+                    _pendingLoginProf = null;
+                    _pendingRegLogin = cleanLogin;
+                    _pendingRegEmail = cleanEmail;
+                    _pendingRegPass = pass;
+                    _pendingRegPass2 = pass2;
+
+                    Task.Factory.StartNew(delegate
+                    {
+                        string sendErr;
+                        bool sent = EmailOtpService.SendCode(cleanEmail, out sendErr);
+                        BeginInvoke((Action)(delegate
+                        {
+                            if (_closing || IsDisposed || !_welcomeReady || _welcomeView == null || _welcomeView.IsDisposed) return;
+                            JavaScriptSerializer jsUi = new JavaScriptSerializer();
+                            if (sent)
+                            {
+                                Dictionary<string, object> vn = new Dictionary<string, object>();
+                                vn["type"] = "tl_verify_needed";
+                                vn["flow"] = "register";
+                                vn["email"] = cleanEmail;
+                                _welcomeView.CoreWebView2.PostWebMessageAsJson(jsUi.Serialize(vn));
+                            }
+                            else
+                            {
+                                Dictionary<string, object> er = new Dictionary<string, object>();
+                                er["type"] = "tl_auth_err";
+                                er["mode"] = "register";
+                                er["error"] = sendErr;
+                                _welcomeView.CoreWebView2.PostWebMessageAsJson(jsUi.Serialize(er));
+                            }
+                        }));
+                    });
+                    return;
+                }
+                if (act == "tl_resend_code")
+                {
+                    string emailCopy = _pendingRegEmail;
+                    if (string.IsNullOrEmpty(emailCopy)) return;
+                    Task.Factory.StartNew(delegate
+                    {
+                        string sendErr;
+                        bool sent = EmailOtpService.SendCode(emailCopy, out sendErr);
+                        if (!sent)
+                        {
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (_closing || IsDisposed || !_welcomeReady || _welcomeView == null || _welcomeView.IsDisposed) return;
+                                Dictionary<string, object> er = new Dictionary<string, object>();
+                                er["type"] = "tl_auth_err";
+                                er["mode"] = "verify";
+                                er["error"] = sendErr;
+                                _welcomeView.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(er));
+                            }));
+                        }
+                    });
+                    return;
+                }
+                if (act == "tl_verify_code")
+                {
+                    object oCode;
+                    string code = msg.TryGetValue("code", out oCode) ? (Convert.ToString(oCode) ?? "").Trim() : "";
+                    string flowCopy = _pendingAuthFlow;
+                    UserProfile loginProfCopy = _pendingLoginProf;
+                    string emailCopy = _pendingRegEmail;
+                    string loginCopy = _pendingRegLogin;
+                    string passCopy = _pendingRegPass;
+                    string pass2Copy = _pendingRegPass2;
+                    Task.Factory.StartNew(delegate
+                    {
+                        string vErr;
+                        bool ok = EmailOtpService.VerifyCode(emailCopy, code, out vErr);
+                        BeginInvoke((Action)(delegate
+                        {
+                            if (_closing || IsDisposed || !_welcomeReady || _welcomeView == null || _welcomeView.IsDisposed) return;
+                            JavaScriptSerializer jsUi = new JavaScriptSerializer();
+                            if (!ok)
+                            {
+                                Dictionary<string, object> er = new Dictionary<string, object>();
+                                er["type"] = "tl_auth_err";
+                                er["mode"] = "verify";
+                                er["error"] = vErr;
+                                _welcomeView.CoreWebView2.PostWebMessageAsJson(jsUi.Serialize(er));
+                                return;
+                            }
+                            if (flowCopy == "login" && loginProfCopy != null)
+                            {
+                                _pendingLoginProf = null;
+                                _pendingAuthFlow = "register";
+                                _pendingRegEmail = "";
+                                AuthService.SaveProfile(loginProfCopy);
+                                CompleteSignIn(loginProfCopy);
+                                return;
+                            }
+                            // Код подтверждён — теперь проверяем объединение или создаём аккаунт!
+                            string err;
+                            UserProfile mergeCand;
+                            UserProfile prof = AuthService.RegisterLocalByLogin(loginCopy, passCopy, pass2Copy, emailCopy, _pendingRegAvatarBytes, false, out mergeCand, out err);
+                            if (prof != null)
+                            {
+                                _pendingRegAvatarBytes = null;
+                                _pendingRegLogin = "";
+                                _pendingRegEmail = "";
+                                _pendingRegPass = "";
+                                _pendingRegPass2 = "";
+                                CompleteSignIn(prof);
+                            }
+                            else if (mergeCand != null)
+                            {
+                                Dictionary<string, object> mo = new Dictionary<string, object>();
+                                mo["type"] = "tl_merge_offer";
+                                mo["email"] = mergeCand.Email;
+                                mo["existingName"] = mergeCand.Name;
+                                mo["existingProvider"] = mergeCand.Provider;
+                                mo["existingAvatar"] = AuthService.BuildAvatarDataUri(mergeCand);
+                                mo["newName"] = loginCopy;
+                                mo["newAvatar"] = (_pendingRegAvatarBytes != null && _pendingRegAvatarBytes.Length > 32)
+                                    ? ("data:image/jpeg;base64," + Convert.ToBase64String(_pendingRegAvatarBytes))
+                                    : "";
+                                _welcomeView.CoreWebView2.PostWebMessageAsJson(jsUi.Serialize(mo));
+                            }
+                            else
+                            {
+                                Dictionary<string, object> er = new Dictionary<string, object>();
+                                er["type"] = "tl_auth_err";
+                                er["mode"] = "verify";
+                                er["error"] = err;
+                                _welcomeView.CoreWebView2.PostWebMessageAsJson(jsUi.Serialize(er));
+                            }
+                        }));
+                    });
+                    return;
+                }
+                if (act == "tl_register_merge")
+                {
+                    object oL, oE, oP, oP2;
+                    string login = !string.IsNullOrEmpty(_pendingRegLogin) ? _pendingRegLogin : (msg.TryGetValue("login", out oL) ? Convert.ToString(oL) : "");
+                    string email = !string.IsNullOrEmpty(_pendingRegEmail) ? _pendingRegEmail : (msg.TryGetValue("email", out oE) ? Convert.ToString(oE) : "");
+                    string pass = !string.IsNullOrEmpty(_pendingRegPass) ? _pendingRegPass : (msg.TryGetValue("password", out oP) ? Convert.ToString(oP) : "");
+                    string pass2 = !string.IsNullOrEmpty(_pendingRegPass2) ? _pendingRegPass2 : (msg.TryGetValue("password2", out oP2) ? Convert.ToString(oP2) : "");
+                    string err;
+                    UserProfile mergeCand;
+                    UserProfile prof = AuthService.RegisterLocalByLogin(login, pass, pass2, email, _pendingRegAvatarBytes, true, out mergeCand, out err);
+                    if (prof != null)
+                    {
+                        _pendingRegAvatarBytes = null;
+                        _pendingRegLogin = "";
+                        _pendingRegEmail = "";
+                        _pendingRegPass = "";
+                        _pendingRegPass2 = "";
+                        _pendingMergedProfile = prof;
+                    }
+                    return;
+                }
+                if (act == "tl_merge_done")
+                {
+                    UserProfile mp = _pendingMergedProfile;
+                    _pendingMergedProfile = null;
+                    if (mp != null)
+                    {
+                        // Все существующие чаты (chats.json) и кастомизация (settings.json, обои, ярлыки)
+                        // сохраняются и сразу применяются к объединённому аккаунту
+                        CompleteSignIn(mp);
+                        ApplyThemeToUI(true);
+                    }
+                    return;
+                }
                 if (act == "google_window")
                 {
                     // Выходим из синхронного WebMessageReceived, иначе ShowDialog() блокирует
@@ -1638,6 +1970,22 @@ namespace TerraLume
                 {
                     AuthService.SaveCustomAvatar(dlg.FileName, _profile);
                     UpdateAvatarUI();
+                    string smallAv = AuthService.BuildSmallAvatarDataUri(_profile);
+                    if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+                    {
+                        try
+                        {
+                            Dictionary<string, object> ap = new Dictionary<string, object>();
+                            ap["type"] = "my_avatar";
+                            ap["dataUri"] = smallAv;
+                            _homeView.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(ap));
+                        }
+                        catch { }
+                    }
+                    string uCopy = _profile.Username ?? "";
+                    string nCopy = _profile.Name ?? uCopy;
+                    if (!string.IsNullOrEmpty(uCopy))
+                        Task.Factory.StartNew(delegate { ChatBackend.RegisterOrTouchUser(uCopy, nCopy, smallAv); });
                 }
             }
         }
@@ -1825,14 +2173,43 @@ namespace TerraLume
             {
                 if (dlg.ShowDialog(this) == DialogResult.OK)
                 {
+                    if (dlg.DeleteRequested)
+                    {
+                        AuthService.DeleteAccount(_profile);
+                        _profile = null;
+                        ResetChatNotifyState();
+                        UpdateAvatarUI();
+                        BeginInvoke((Action)(async delegate { await ShowWelcomeAsync(""); }));
+                        return;
+                    }
                     bool changedProfile = false;
                     bool changedUsername = false;
 
                     string newName = (dlg.ResultName ?? "").Trim();
-                    if (newName.Length > 0 && newName != (_profile.Name ?? ""))
+                    string oldLogin = _profile.Login ?? "";
+                    string oldName = _profile.Name ?? "";
+                    if (newName.Length > 0 && !string.Equals(newName, oldName, StringComparison.Ordinal))
                     {
-                        _profile.Name = newName;
-                        changedProfile = true;
+                        bool isTlAcct = string.Equals(_profile.Provider, "terralume", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(_profile.Provider, "google", StringComparison.OrdinalIgnoreCase)
+                            || !string.IsNullOrEmpty(oldLogin);
+                        if (isTlAcct)
+                        {
+                            if (AuthService.GetLoginNextChangeMs(_profile) <= 0 && AuthService.IsValidLogin(newName))
+                            {
+                                string newLoginNorm = newName.ToLowerInvariant();
+                                _profile.Name = newName;
+                                _profile.Login = newLoginNorm;
+                                _profile.LoginChangedAtMs = AuthService.NowUnixMs();
+                                AuthService.UpdateAccountLogin(oldLogin, _profile.Email, newName);
+                                changedProfile = true;
+                            }
+                        }
+                        else
+                        {
+                            _profile.Name = newName;
+                            changedProfile = true;
+                        }
                     }
 
                     string cleanUser = AuthService.NormalizeUsername(dlg.ResultUsername ?? "");
@@ -1840,9 +2217,11 @@ namespace TerraLume
                     if (!string.IsNullOrEmpty(cleanUser)
                         && !string.Equals(cleanUser, curUser, StringComparison.OrdinalIgnoreCase)
                         && AuthService.IsValidUsername(cleanUser)
+                        && !AuthService.IsSameAsLogin(_profile, cleanUser)
                         && AuthService.GetUsernameNextChangeMs(_profile) <= 0)
                     {
                         _profile.Username = cleanUser;
+                        _profile.NeedsMessengerUsername = false;
                         _profile.UsernameChangedAtMs = AuthService.NowUnixMs();
                         changedProfile = true;
                         changedUsername = true;
@@ -2964,6 +3343,12 @@ namespace TerraLume
                         res["username"] = curUser;
                         res["nextChangeMs"] = AuthService.GetUsernameNextChangeMs(_profile);
                     }
+                    else if (AuthService.IsSameAsLogin(_profile, clean))
+                    {
+                        res["error"] = "Юзернейм не может совпадать с логином.";
+                        res["username"] = curUser;
+                        res["nextChangeMs"] = AuthService.GetUsernameNextChangeMs(_profile);
+                    }
                     else if (_profile != null && string.Equals(curUser, clean, StringComparison.OrdinalIgnoreCase))
                     {
                         // Тот же юзернейм — кулдаун не запускаем
@@ -2989,6 +3374,7 @@ namespace TerraLume
                             else
                             {
                                 _profile.Username = clean;
+                                _profile.NeedsMessengerUsername = false;
                                 _profile.UsernameChangedAtMs = AuthService.NowUnixMs();
                             }
                             AuthService.SaveProfile(_profile);
@@ -3030,12 +3416,14 @@ namespace TerraLume
                             md["ts"] = msgs[i].TsMs;
                             arr.Add(md);
                         }
-                        Dictionary<string, string> usersMap = ok ? ChatBackend.GetUsersMap(peerList) : new Dictionary<string, string>();
+                        Dictionary<string, string> avatarsMap = new Dictionary<string, string>();
+                        Dictionary<string, string> usersMap = ok ? ChatBackend.GetUsersInfo(peerList, out avatarsMap) : new Dictionary<string, string>();
                         Dictionary<string, object> payload = new Dictionary<string, object>();
                         payload["type"] = "chat_sync";
                         payload["ok"] = ok;
                         payload["messages"] = arr;
                         payload["users"] = usersMap;
+                        payload["avatars"] = avatarsMap;
                         try
                         {
                             BeginInvoke((Action)(delegate
@@ -3056,9 +3444,10 @@ namespace TerraLume
                     string text = msg.TryGetValue("text", out oText) ? Convert.ToString(oText) : "";
                     string tmpId = msg.TryGetValue("tmpId", out oTmp) ? Convert.ToString(oTmp) : "";
                     string myName = _profile != null ? (_profile.Name ?? myUser) : myUser;
+                    string myAv = AuthService.BuildSmallAvatarDataUri(_profile);
                     Task.Factory.StartNew(delegate
                     {
-                        ChatBackend.RegisterOrTouchUser(myUser, myName);
+                        ChatBackend.RegisterOrTouchUser(myUser, myName, myAv);
                         string err;
                         OnlineMessage saved = ChatBackend.SendMessage(myUser, toUser, text, out err);
                         if (_closing || IsDisposed || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
@@ -3113,6 +3502,7 @@ namespace TerraLume
                                 payload["exists"] = true;
                                 payload["username"] = u.Username;
                                 payload["name"] = u.DisplayName;
+                                payload["avatar"] = u.AvatarUrl ?? "";
                             }
                         }
                         if (_closing || IsDisposed || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
@@ -3143,6 +3533,7 @@ namespace TerraLume
                             Dictionary<string, string> ud = new Dictionary<string, string>();
                             ud["username"] = users[i].Username;
                             ud["name"] = users[i].DisplayName;
+                            ud["avatar"] = users[i].AvatarUrl ?? "";
                             arr.Add(ud);
                         }
                         Dictionary<string, object> payload = new Dictionary<string, object>();
@@ -5338,7 +5729,7 @@ namespace TerraLume
                     else if (key == "home_bg_style")
                     {
                         string hb = Convert.ToString(valObj).ToLowerInvariant();
-                        if (hb == "glow" || hb == "aurora" || hb == "sunset" || hb == "mesh" || hb == "dots" || hb == "grid" || hb == "waves" || hb == "solid" || hb == "live" || hb == "image") _cfg.HomeBgStyle = hb;
+                        if (AppSettings.IsAllowed(hb, AppSettings.AllowedBgStyles)) _cfg.HomeBgStyle = hb;
                     }
                     else if (key == "live_wallpaper")
                     {
@@ -5347,7 +5738,7 @@ namespace TerraLume
                         {
                             if (_cfg.HomeBgStyle == "live") _cfg.HomeBgStyle = "glow";
                         }
-                        else if (lw == "stars" || lw == "nebula" || lw == "rain" || lw == "particles" || lw == "matrix" || lw == "sakura" || lw == "aurora_live" || lw == "ocean_live")
+                        else if (AppSettings.IsAllowed(lw, AppSettings.AllowedLiveWallpapers))
                         {
                             _cfg.LiveWallpaper = lw;
                             _cfg.HomeBgStyle = "live";
@@ -6368,13 +6759,6 @@ namespace TerraLume
                     });
                     y += AccountRowH + 2;
                 }
-                _items.Add(new PopItem
-                {
-                    Kind = "google_switch",
-                    Title = "Переключить аккаунт Google…",
-                    Bounds = new Rectangle(PadX, y, PopW - PadX * 2, ActionRowH)
-                });
-                y += ActionRowH + 4;
                 _dividersY.Add(y + DividerH / 2);
                 y += DividerH;
             }
@@ -6704,251 +7088,760 @@ namespace TerraLume
         public string ResultName { get; private set; }
         public string ResultUsername { get; private set; }
         public bool ResultSoundEnabled { get; private set; }
+        public bool DeleteRequested { get; private set; }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWCP_ROUND = 2;
+
+        private const int DlgW = 468;
+        private const int DlgH = 482;
+        private const float CardRadius = 18f;
 
         private readonly UserProfile _profile;
+        private readonly bool _dark;
         private readonly Color _accent;
         private readonly Action _pickAvatarAction;
         private readonly Action _testSoundAction;
-        private readonly PictureBox _avatarBox;
+        private readonly long _nextChangeMs;
+        private readonly long _loginNextChangeMs;
+        private readonly bool _isLoginProfile;
+
+        private readonly bool _nameCanEdit;
+        private readonly bool _userCanEdit;
+        private Bitmap _avatarBmp;
         private readonly TextBox _nameBox;
         private readonly TextBox _userBox;
-        private readonly CheckBox _soundCheck;
-        private readonly Label _userHint;
-        private readonly Label _errLbl;
-        private readonly long _nextChangeMs;
+        private bool _soundOn;
+        private bool _nameFocused;
+        private bool _userFocused;
+        private string _errorText = "";
+
+        private bool _confirmDeleteMode;
+        private string _hoverId = "";
+        private string _pressId = "";
+        private bool _dragging;
+        private Point _dragStartMouse;
+        private Point _dragStartForm;
+
+        private Timer _fadeTimer;
+
+        // Цветовая палитра
+        private readonly Color _bg;
+        private readonly Color _cardBg;
+        private readonly Color _cardBorder;
+        private readonly Color _inputBg;
+        private readonly Color _inputBorder;
+        private readonly Color _fg;
+        private readonly Color _muted;
+        private readonly Color _secBtnBg;
+        private readonly Color _secBtnHover;
+        private readonly Color _divider;
+
+        // Геометрия интерактивных элементов
+        private readonly Rectangle _closeRect = new Rectangle(422, 12, 32, 32);
+        private readonly Rectangle _heroRect = new Rectangle(20, 56, 428, 102);
+        private readonly Rectangle _avatarRect = new Rectangle(36, 71, 72, 72);
+        private readonly Rectangle _photoBtnRect = new Rectangle(340, 90, 90, 34);
+        private readonly Rectangle _fieldsCardRect = new Rectangle(20, 174, 428, 198);
+        private readonly Rectangle _nameInputRect = new Rectangle(38, 212, 392, 38);
+        private readonly Rectangle _userInputRect = new Rectangle(38, 312, 392, 38);
+        private readonly Rectangle _errRect = new Rectangle(20, 384, 428, 26);
+        private readonly Rectangle _delBtnRect = new Rectangle(20, 430, 146, 36);
+        private readonly Rectangle _cancelBtnRect = new Rectangle(242, 430, 92, 36);
+        private readonly Rectangle _saveBtnRect = new Rectangle(342, 430, 106, 36);
+
+        // Геометрия оверлея подтверждения удаления
+        private readonly Rectangle _cfCardRect = new Rectangle(40, 129, 388, 224);
+        private readonly Rectangle _cfCancelRect = new Rectangle(64, 299, 162, 36);
+        private readonly Rectangle _cfDeleteRect = new Rectangle(242, 299, 162, 36);
 
         public AccountSettingsDialog(UserProfile profile, bool soundEnabled, bool dark, Color accent, Action pickAvatarAction, Action testSoundAction)
         {
             _profile = profile;
+            _dark = dark;
             _accent = accent;
             _pickAvatarAction = pickAvatarAction;
             _testSoundAction = testSoundAction;
+            _soundOn = soundEnabled;
             _nextChangeMs = AuthService.GetUsernameNextChangeMs(profile);
+            _loginNextChangeMs = AuthService.GetLoginNextChangeMs(profile);
+            _isLoginProfile = string.Equals(profile.Provider, "terralume", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(profile.Provider, "google", StringComparison.OrdinalIgnoreCase)
+                || !string.IsNullOrEmpty(profile.Login);
+
+            _bg = dark ? Color.FromArgb(20, 21, 27) : Color.FromArgb(245, 247, 251);
+            _cardBg = dark ? Color.FromArgb(29, 31, 39) : Color.White;
+            _cardBorder = dark ? Color.FromArgb(46, 49, 62) : Color.FromArgb(224, 230, 240);
+            _inputBg = dark ? Color.FromArgb(17, 18, 24) : Color.FromArgb(244, 246, 251);
+            _inputBorder = dark ? Color.FromArgb(52, 56, 72) : Color.FromArgb(212, 219, 232);
+            _fg = dark ? Color.FromArgb(242, 244, 250) : Color.FromArgb(18, 22, 32);
+            _muted = dark ? Color.FromArgb(148, 156, 174) : Color.FromArgb(100, 112, 132);
+            _secBtnBg = dark ? Color.FromArgb(40, 43, 55) : Color.FromArgb(232, 237, 245);
+            _secBtnHover = dark ? Color.FromArgb(54, 58, 74) : Color.FromArgb(218, 225, 238);
+            _divider = dark ? Color.FromArgb(42, 45, 58) : Color.FromArgb(226, 232, 242);
 
             Text = "Настройки аккаунта — TerraLume";
-            FormBorderStyle = FormBorderStyle.FixedDialog;
+            FormBorderStyle = FormBorderStyle.None;
+            AutoScaleMode = AutoScaleMode.None;
             MaximizeBox = false;
             MinimizeBox = false;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
-            ClientSize = new Size(430, 392);
-            Font = new Font("Segoe UI", 9.5f);
+            ClientSize = new Size(DlgW, DlgH);
+            BackColor = _bg;
+            ForeColor = _fg;
+            DoubleBuffered = true;
+            KeyPreview = true;
+            Opacity = 0.0;
 
-            Color bg = dark ? Color.FromArgb(30, 31, 36) : Color.FromArgb(248, 250, 252);
-            Color card = dark ? Color.FromArgb(40, 42, 49) : Color.White;
-            Color fg = dark ? Color.FromArgb(240, 242, 246) : Color.FromArgb(24, 26, 30);
-            Color muted = dark ? Color.FromArgb(156, 163, 175) : Color.FromArgb(100, 116, 139);
-            Color inputBg = dark ? Color.FromArgb(26, 27, 32) : Color.FromArgb(241, 245, 249);
-            Color btnSecBg = dark ? Color.FromArgb(52, 54, 63) : Color.FromArgb(226, 232, 240);
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
 
-            BackColor = bg;
-            ForeColor = fg;
+            _avatarBmp = AuthService.LoadAvatarBitmap(profile, 72, accent);
 
-            // Карточка аватара + почты
-            Panel hdr = new Panel();
-            hdr.Location = new Point(20, 18);
-            hdr.Size = new Size(390, 86);
-            hdr.BackColor = card;
-            Controls.Add(hdr);
+            // Поле имени / логина (без рамок, внутри скруглённого контейнера)
+            _nameBox = new TextBox();
+            _nameBox.BorderStyle = BorderStyle.None;
+            _nameBox.BackColor = _inputBg;
+            _nameBox.ForeColor = _fg;
+            _nameBox.Font = new Font("Segoe UI", 10.5f);
+            _nameBox.Location = new Point(_nameInputRect.X + 12, _nameInputRect.Y + 9);
+            _nameBox.Width = _nameInputRect.Width - 24;
+            _nameBox.MaxLength = _isLoginProfile ? 10 : 48;
+            _nameBox.Text = (_isLoginProfile && !string.IsNullOrEmpty(profile.Login)) ? profile.Login : (profile.Name ?? "");
+            _nameCanEdit = !_isLoginProfile || (_loginNextChangeMs <= 0);
+            _nameBox.ReadOnly = !_nameCanEdit;
+            _nameBox.TabStop = _nameCanEdit;
+            if (!_nameCanEdit)
+            {
+                _nameBox.BackColor = dark ? Color.FromArgb(24, 25, 32) : Color.FromArgb(236, 239, 245);
+                _nameBox.ForeColor = _muted;
+                _nameBox.Cursor = Cursors.Default;
+            }
+            _nameBox.GotFocus += delegate { if (_nameCanEdit) { _nameFocused = true; Invalidate(_fieldsCardRect); } };
+            _nameBox.LostFocus += delegate { _nameFocused = false; Invalidate(_fieldsCardRect); };
+            _nameBox.TextChanged += delegate { if (_errorText.Length > 0) { _errorText = ""; Invalidate(_errRect); } };
+            Controls.Add(_nameBox);
 
-            _avatarBox = new PictureBox();
-            _avatarBox.Location = new Point(14, 11);
-            _avatarBox.Size = new Size(64, 64);
-            _avatarBox.SizeMode = PictureBoxSizeMode.Zoom;
-            _avatarBox.Image = AuthService.LoadAvatarBitmap(profile, 64, accent);
-            hdr.Controls.Add(_avatarBox);
+            // Поле юзернейма (после префикса @)
+            _userBox = new TextBox();
+            _userBox.BorderStyle = BorderStyle.None;
+            _userBox.BackColor = _inputBg;
+            _userBox.ForeColor = _fg;
+            _userBox.Font = new Font("Segoe UI", 10.5f);
+            _userBox.Location = new Point(_userInputRect.X + 34, _userInputRect.Y + 9);
+            _userBox.Width = _userInputRect.Width - 46;
+            _userBox.MaxLength = 24;
+            _userBox.Text = profile.Username ?? "";
+            _userCanEdit = (_nextChangeMs <= 0);
+            _userBox.ReadOnly = !_userCanEdit;
+            _userBox.TabStop = _userCanEdit;
+            if (!_userCanEdit)
+            {
+                _userBox.BackColor = dark ? Color.FromArgb(24, 25, 32) : Color.FromArgb(236, 239, 245);
+                _userBox.ForeColor = _muted;
+                _userBox.Cursor = Cursors.Default;
+            }
+            _userBox.GotFocus += delegate { if (_userCanEdit) { _userFocused = true; Invalidate(_fieldsCardRect); } };
+            _userBox.LostFocus += delegate { _userFocused = false; Invalidate(_fieldsCardRect); };
+            _userBox.TextChanged += delegate { if (_errorText.Length > 0) { _errorText = ""; Invalidate(_errRect); } };
+            Controls.Add(_userBox);
 
-            string mail = string.IsNullOrEmpty(profile.Email) ? "Без привязанной почты" : profile.Email;
-            string provLabel = string.Equals(profile.Provider, "google", StringComparison.OrdinalIgnoreCase)
-                ? "Google аккаунт"
-                : "Локальный аккаунт";
+            _fadeTimer = new Timer();
+            _fadeTimer.Interval = 12;
+            _fadeTimer.Tick += delegate
+            {
+                double next = Opacity + 0.14;
+                if (next >= 1.0)
+                {
+                    Opacity = 1.0;
+                    _fadeTimer.Stop();
+                }
+                else
+                {
+                    Opacity = next;
+                }
+            };
+        }
 
-            Label emailLbl = new Label();
-            emailLbl.Text = mail;
-            emailLbl.Location = new Point(92, 16);
-            emailLbl.Size = new Size(188, 22);
-            emailLbl.ForeColor = fg;
-            emailLbl.Font = new Font("Segoe UI", 9.6f, FontStyle.Bold);
-            emailLbl.AutoEllipsis = true;
-            hdr.Controls.Add(emailLbl);
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW
+                return cp;
+            }
+        }
 
-            Label provLbl = new Label();
-            provLbl.Text = provLabel;
-            provLbl.Location = new Point(92, 40);
-            provLbl.Size = new Size(180, 18);
-            provLbl.ForeColor = muted;
-            provLbl.Font = new Font("Segoe UI", 8.5f);
-            hdr.Controls.Add(provLbl);
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                int pref = DWMWCP_ROUND;
+                DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref pref, sizeof(int));
+            }
+            catch { }
+            using (GraphicsPath rp = MakeRoundRect(new RectangleF(0, 0, Width, Height), CardRadius))
+                Region = new Region(rp);
+        }
 
-            Button avBtn = new Button();
-            avBtn.Text = "Фото";
-            avBtn.Location = new Point(296, 27);
-            avBtn.Size = new Size(78, 32);
-            avBtn.FlatStyle = FlatStyle.Flat;
-            avBtn.FlatAppearance.BorderSize = 0;
-            avBtn.BackColor = btnSecBg;
-            avBtn.ForeColor = fg;
-            avBtn.Cursor = Cursors.Hand;
-            avBtn.Click += delegate
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            _fadeTimer.Start();
+            if (_nameCanEdit)
+            {
+                _nameBox.Focus();
+                _nameBox.SelectionStart = _nameBox.Text.Length;
+            }
+            else if (_userCanEdit)
+            {
+                _userBox.Focus();
+                _userBox.SelectionStart = _userBox.Text.Length;
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                if (_confirmDeleteMode)
+                {
+                    SetConfirmDeleteMode(false);
+                }
+                else
+                {
+                    DialogResult = DialogResult.Cancel;
+                    Close();
+                }
+                return;
+            }
+            if (e.KeyCode == Keys.Enter && !_confirmDeleteMode)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                TrySave();
+                return;
+            }
+            base.OnKeyDown(e);
+        }
+
+        private void SetConfirmDeleteMode(bool on)
+        {
+            _confirmDeleteMode = on;
+            _hoverId = "";
+            _pressId = "";
+            _nameBox.Visible = !on;
+            _userBox.Visible = !on;
+            Invalidate();
+        }
+
+        private string HitTestId(Point pt)
+        {
+            if (_confirmDeleteMode)
+            {
+                if (_cfCancelRect.Contains(pt)) return "cf_cancel";
+                if (_cfDeleteRect.Contains(pt)) return "cf_delete";
+                if (_closeRect.Contains(pt)) return "close";
+                return "";
+            }
+            if (_closeRect.Contains(pt)) return "close";
+            if (_avatarRect.Contains(pt) || _photoBtnRect.Contains(pt)) return "photo";
+            if (_delBtnRect.Contains(pt)) return "delete";
+            if (_cancelBtnRect.Contains(pt)) return "cancel";
+            if (_saveBtnRect.Contains(pt)) return "save";
+            return "";
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            string hit = HitTestId(e.Location);
+            if (!string.IsNullOrEmpty(hit))
+            {
+                _pressId = hit;
+                Invalidate();
+                return;
+            }
+            if (!_confirmDeleteMode && _nameInputRect.Contains(e.Location) && _nameCanEdit)
+            {
+                _nameBox.Focus();
+                return;
+            }
+            if (!_confirmDeleteMode && _userInputRect.Contains(e.Location) && _userCanEdit)
+            {
+                _userBox.Focus();
+                return;
+            }
+            if (e.Y <= 54)
+            {
+                _dragging = true;
+                _dragStartMouse = Cursor.Position;
+                _dragStartForm = Location;
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_dragging)
+            {
+                Point cur = Cursor.Position;
+                Location = new Point(_dragStartForm.X + (cur.X - _dragStartMouse.X), _dragStartForm.Y + (cur.Y - _dragStartMouse.Y));
+                return;
+            }
+            string hit = HitTestId(e.Location);
+            if (hit != _hoverId)
+            {
+                _hoverId = hit;
+                Cursor = string.IsNullOrEmpty(hit) ? Cursors.Default : Cursors.Hand;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_dragging)
+            {
+                _dragging = false;
+                return;
+            }
+            if (e.Button != MouseButtons.Left) return;
+            string hit = HitTestId(e.Location);
+            string pressed = _pressId;
+            _pressId = "";
+            Invalidate();
+            if (string.IsNullOrEmpty(hit) || hit != pressed) return;
+
+            if (hit == "close")
+            {
+                if (_confirmDeleteMode) SetConfirmDeleteMode(false);
+                else { DialogResult = DialogResult.Cancel; Close(); }
+            }
+            else if (hit == "cancel")
+            {
+                DialogResult = DialogResult.Cancel;
+                Close();
+            }
+            else if (hit == "photo")
             {
                 if (_pickAvatarAction != null)
                 {
                     _pickAvatarAction();
-                    Image old = _avatarBox.Image;
-                    _avatarBox.Image = AuthService.LoadAvatarBitmap(_profile, 64, _accent);
+                    Bitmap old = _avatarBmp;
+                    _avatarBmp = AuthService.LoadAvatarBitmap(_profile, 72, _accent);
                     if (old != null) old.Dispose();
+                    Invalidate(_heroRect);
                 }
-            };
-            hdr.Controls.Add(avBtn);
-
-            // Имя
-            Label nameLbl = new Label();
-            nameLbl.Text = "Имя профиля";
-            nameLbl.Location = new Point(20, 122);
-            nameLbl.Size = new Size(390, 20);
-            nameLbl.ForeColor = muted;
-            nameLbl.Font = new Font("Segoe UI", 8.8f, FontStyle.Bold);
-            Controls.Add(nameLbl);
-
-            _nameBox = new TextBox();
-            _nameBox.Location = new Point(20, 145);
-            _nameBox.Size = new Size(390, 28);
-            _nameBox.BackColor = inputBg;
-            _nameBox.ForeColor = fg;
-            _nameBox.BorderStyle = BorderStyle.FixedSingle;
-            _nameBox.Font = new Font("Segoe UI", 10.5f);
-            _nameBox.Text = profile.Name ?? "";
-            Controls.Add(_nameBox);
-
-            // Юзернейм
-            Label userLbl = new Label();
-            userLbl.Text = "Юзернейм (для чатов и приветствия)";
-            userLbl.Location = new Point(20, 186);
-            userLbl.Size = new Size(390, 20);
-            userLbl.ForeColor = muted;
-            userLbl.Font = new Font("Segoe UI", 8.8f, FontStyle.Bold);
-            Controls.Add(userLbl);
-
-            Label atLbl = new Label();
-            atLbl.Text = "@";
-            atLbl.Location = new Point(20, 212);
-            atLbl.Size = new Size(20, 24);
-            atLbl.ForeColor = accent;
-            atLbl.Font = new Font("Segoe UI", 11f, FontStyle.Bold);
-            Controls.Add(atLbl);
-
-            _userBox = new TextBox();
-            _userBox.Location = new Point(40, 209);
-            _userBox.Size = new Size(370, 28);
-            _userBox.BackColor = inputBg;
-            _userBox.ForeColor = fg;
-            _userBox.BorderStyle = BorderStyle.FixedSingle;
-            _userBox.Font = new Font("Segoe UI", 10.5f);
-            _userBox.Text = profile.Username ?? "";
-            _userBox.Enabled = (_nextChangeMs <= 0);
-            Controls.Add(_userBox);
-
-            _userHint = new Label();
-            _userHint.Location = new Point(20, 241);
-            _userHint.Size = new Size(390, 20);
-            _userHint.ForeColor = muted;
-            _userHint.Font = new Font("Segoe UI", 8.1f);
-            _userHint.Text = _nextChangeMs > 0
-                ? ("Менять раз в 7 дней. Осталось: " + AuthService.FormatCooldownRemaining(_nextChangeMs) + " (до " + AuthService.FormatNextChangeDateLocal(_nextChangeMs) + ")")
-                : "Латиница, цифры, точка или _ (3–24 симв.). Меняется раз в 7 дней.";
-            Controls.Add(_userHint);
-
-            // Звук уведомлений
-            _soundCheck = new CheckBox();
-            _soundCheck.Text = "Звук уведомлений в чатах";
-            _soundCheck.Location = new Point(20, 276);
-            _soundCheck.Size = new Size(260, 24);
-            _soundCheck.Checked = soundEnabled;
-            _soundCheck.ForeColor = fg;
-            _soundCheck.Cursor = Cursors.Hand;
-            Controls.Add(_soundCheck);
-
-            Button testBtn = new Button();
-            testBtn.Text = "Проверить звук";
-            testBtn.Location = new Point(288, 272);
-            testBtn.Size = new Size(122, 30);
-            testBtn.FlatStyle = FlatStyle.Flat;
-            testBtn.FlatAppearance.BorderSize = 0;
-            testBtn.BackColor = btnSecBg;
-            testBtn.ForeColor = fg;
-            testBtn.Font = new Font("Segoe UI", 8.6f);
-            testBtn.Cursor = Cursors.Hand;
-            testBtn.Click += delegate
+            }
+            else if (hit == "save")
             {
-                if (_testSoundAction != null) _testSoundAction();
-            };
-            Controls.Add(testBtn);
-
-            _errLbl = new Label();
-            _errLbl.Location = new Point(20, 308);
-            _errLbl.Size = new Size(390, 20);
-            _errLbl.ForeColor = Color.FromArgb(248, 113, 113);
-            _errLbl.Font = new Font("Segoe UI", 8.5f);
-            Controls.Add(_errLbl);
-
-            Button cancelBtn = new Button();
-            cancelBtn.Text = "Отмена";
-            cancelBtn.DialogResult = DialogResult.Cancel;
-            cancelBtn.Location = new Point(206, 338);
-            cancelBtn.Size = new Size(96, 34);
-            cancelBtn.FlatStyle = FlatStyle.Flat;
-            cancelBtn.FlatAppearance.BorderSize = 0;
-            cancelBtn.BackColor = btnSecBg;
-            cancelBtn.ForeColor = fg;
-            cancelBtn.Cursor = Cursors.Hand;
-            Controls.Add(cancelBtn);
-
-            Button saveBtn = new Button();
-            saveBtn.Text = "Сохранить";
-            saveBtn.Location = new Point(312, 338);
-            saveBtn.Size = new Size(98, 34);
-            saveBtn.FlatStyle = FlatStyle.Flat;
-            saveBtn.FlatAppearance.BorderSize = 0;
-            saveBtn.BackColor = accent;
-            saveBtn.ForeColor = Color.White;
-            saveBtn.Font = new Font("Segoe UI", 9.4f, FontStyle.Bold);
-            saveBtn.Cursor = Cursors.Hand;
-            saveBtn.Click += OnSaveClick;
-            Controls.Add(saveBtn);
-
-            AcceptButton = saveBtn;
-            CancelButton = cancelBtn;
+                TrySave();
+            }
+            else if (hit == "delete")
+            {
+                SetConfirmDeleteMode(true);
+            }
+            else if (hit == "cf_cancel")
+            {
+                SetConfirmDeleteMode(false);
+            }
+            else if (hit == "cf_delete")
+            {
+                DeleteRequested = true;
+                DialogResult = DialogResult.OK;
+                Close();
+            }
         }
 
-        private void OnSaveClick(object sender, EventArgs e)
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (!_dragging && _hoverId.Length > 0)
+            {
+                _hoverId = "";
+                Cursor = Cursors.Default;
+                Invalidate();
+            }
+        }
+
+        private void TrySave()
         {
             string name = (_nameBox.Text ?? "").Trim();
             if (name.Length == 0)
             {
-                _errLbl.Text = "Введите имя профиля.";
+                _errorText = _isLoginProfile ? "Введите логин." : "Введите имя профиля.";
+                Invalidate(_errRect);
+                return;
+            }
+            if (_isLoginProfile && _nameCanEdit && !AuthService.IsValidLogin(name))
+            {
+                _errorText = "Логин: 3–10 символов (латиница, цифры, точка или _).";
+                Invalidate(_errRect);
                 return;
             }
             string rawU = _userBox.Text ?? "";
             string cleanU = AuthService.NormalizeUsername(rawU);
-            if (_userBox.Enabled && !string.IsNullOrEmpty(cleanU) && !AuthService.IsValidUsername(cleanU))
+            if (_userCanEdit && !string.IsNullOrEmpty(cleanU) && !AuthService.IsValidUsername(cleanU))
             {
-                _errLbl.Text = "Юзернейм: латиница, цифры, точка или _ (3–24 симв.).";
+                _errorText = "Юзернейм: 3–24 символа (латиница, цифры, точка или _).";
+                Invalidate(_errRect);
                 return;
             }
-            ResultName = name;
-            ResultUsername = _userBox.Enabled ? cleanU : (_profile.Username ?? "");
-            ResultSoundEnabled = _soundCheck.Checked;
+            string effLogin = (_isLoginProfile && _nameCanEdit) ? AuthService.NormalizeUsername(name) : AuthService.NormalizeUsername(_profile.Login ?? "");
+            string effUser = _userCanEdit ? cleanU : AuthService.NormalizeUsername(_profile.Username ?? "");
+            if (!string.IsNullOrEmpty(effLogin) && !string.IsNullOrEmpty(effUser) && string.Equals(effLogin, effUser, StringComparison.OrdinalIgnoreCase))
+            {
+                _errorText = "Юзернейм не может совпадать с логином.";
+                Invalidate(_errRect);
+                return;
+            }
+            ResultName = _nameCanEdit ? name : (_profile.Name ?? "");
+            ResultUsername = _userCanEdit ? cleanU : (_profile.Username ?? "");
+            ResultSoundEnabled = _soundOn;
             DialogResult = DialogResult.OK;
             Close();
         }
 
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+
+            g.Clear(_bg);
+
+            // Мягкое акцентное свечение в верхнем левом углу
+            using (GraphicsPath glowPath = new GraphicsPath())
+            {
+                glowPath.AddEllipse(-90, -80, 340, 240);
+                using (PathGradientBrush pgb = new PathGradientBrush(glowPath))
+                {
+                    pgb.CenterColor = Color.FromArgb(_dark ? 42 : 24, _accent);
+                    pgb.SurroundColors = new Color[] { Color.Transparent };
+                    g.FillPath(pgb, glowPath);
+                }
+            }
+
+            // 1. Заголовок окна
+            using (SolidBrush accDot = new SolidBrush(_accent))
+                g.FillEllipse(accDot, 22, 23, 8, 8);
+            using (Font tf = new Font("Segoe UI", 12.2f, FontStyle.Bold))
+            using (SolidBrush tb = new SolidBrush(_fg))
+                g.DrawString("Настройки аккаунта", tf, tb, 38, 15);
+
+            // Кнопка закрытия ×
+            if (_hoverId == "close")
+            {
+                using (SolidBrush cb = new SolidBrush(_dark ? Color.FromArgb(72, 239, 68, 68) : Color.FromArgb(40, 239, 68, 68)))
+                    g.FillEllipse(cb, _closeRect);
+            }
+            Color xCol = (_hoverId == "close") ? Color.FromArgb(248, 113, 113) : _muted;
+            using (Pen xp = new Pen(xCol, 1.8f))
+            {
+                xp.StartCap = LineCap.Round;
+                xp.EndCap = LineCap.Round;
+                int cx = _closeRect.X + _closeRect.Width / 2;
+                int cy = _closeRect.Y + _closeRect.Height / 2;
+                g.DrawLine(xp, cx - 5, cy - 5, cx + 5, cy + 5);
+                g.DrawLine(xp, cx + 5, cy - 5, cx - 5, cy + 5);
+            }
+
+            // 2. Карточка профиля (Hero)
+            using (GraphicsPath hp = MakeRoundRect(_heroRect, 16f))
+            {
+                Color c1 = _dark ? Mix(_cardBg, _accent, 0.14f) : Mix(Color.White, _accent, 0.08f);
+                using (LinearGradientBrush hbr = new LinearGradientBrush(_heroRect, c1, _cardBg, LinearGradientMode.Horizontal))
+                    g.FillPath(hbr, hp);
+                using (Pen hpen = new Pen(_cardBorder, 1f))
+                    g.DrawPath(hpen, hp);
+            }
+
+            // Аватар с акцентным кольцом
+            Rectangle ringRect = new Rectangle(_avatarRect.X - 3, _avatarRect.Y - 3, _avatarRect.Width + 6, _avatarRect.Height + 6);
+            using (Pen rp = new Pen(_accent, 2.2f))
+                g.DrawEllipse(rp, ringRect);
+            if (_avatarBmp != null)
+                g.DrawImage(_avatarBmp, _avatarRect);
+            if (_hoverId == "photo" && _avatarRect.Contains(PointToClient(Cursor.Position)))
+            {
+                using (SolidBrush ov = new SolidBrush(Color.FromArgb(120, 0, 0, 0)))
+                    g.FillEllipse(ov, _avatarRect);
+            }
+            // Мини-значок камеры в углу аватара
+            Rectangle camBadge = new Rectangle(_avatarRect.Right - 22, _avatarRect.Bottom - 22, 23, 23);
+            using (SolidBrush cbb = new SolidBrush(_accent))
+                g.FillEllipse(cbb, camBadge);
+            using (Pen cbp = new Pen(_cardBg, 2f))
+                g.DrawEllipse(cbp, camBadge);
+            using (Pen icp = new Pen(Color.White, 1.4f))
+            {
+                icp.LineJoin = LineJoin.Round;
+                float camX = camBadge.X + 5.5f;
+                float camY = camBadge.Y + 7.5f;
+                using (GraphicsPath crp = MakeRoundRect(new RectangleF(camX, camY, 12f, 8.5f), 2f))
+                    g.DrawPath(icp, crp);
+                g.DrawEllipse(icp, camX + 4f, camY + 2.2f, 4f, 4f);
+            }
+
+            // Имя, почта, бейдж провайдера
+            string displayName = (_isLoginProfile && !string.IsNullOrEmpty(_profile.Login)) ? _profile.Login : (_profile.Name ?? "TerraLume");
+            string mail = string.IsNullOrEmpty(_profile.Email) ? "Без привязанной почты" : _profile.Email;
+            bool isGoogle = string.Equals(_profile.Provider, "google", StringComparison.OrdinalIgnoreCase);
+            string provText = isGoogle ? "Google аккаунт" : "TerraLume ID";
+
+            using (Font nf = new Font("Segoe UI", 12.5f, FontStyle.Bold))
+            using (SolidBrush nb = new SolidBrush(_fg))
+            using (StringFormat sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                g.DrawString(displayName, nf, nb, new RectangleF(124, 71, 208, 26), sf);
+
+            using (Font mf = new Font("Segoe UI", 8.8f))
+            using (SolidBrush mb = new SolidBrush(_muted))
+            using (StringFormat sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                g.DrawString(mail, mf, mb, new RectangleF(124, 97, 208, 19), sf);
+
+            using (Font bf = new Font("Segoe UI", 7.8f, FontStyle.Bold))
+            {
+                SizeF bsz = g.MeasureString(provText, bf);
+                RectangleF pill = new RectangleF(124, 122, bsz.Width + 16, 20);
+                using (GraphicsPath pp = MakeRoundRect(pill, 10f))
+                using (SolidBrush pb = new SolidBrush(Color.FromArgb(_dark ? 52 : 28, _accent)))
+                using (Pen ppen = new Pen(Color.FromArgb(_dark ? 90 : 60, _accent), 1f))
+                {
+                    g.FillPath(pb, pp);
+                    g.DrawPath(ppen, pp);
+                }
+                using (SolidBrush ptb = new SolidBrush(_dark ? Mix(_accent, Color.White, 0.45f) : _accent))
+                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    g.DrawString(provText, bf, ptb, pill, sf);
+            }
+
+            // Кнопка "Фото"
+            DrawPillButton(g, _photoBtnRect, "Фото", _hoverId == "photo", _pressId == "photo", _secBtnBg, _secBtnHover, _fg, Color.Transparent, 10f, 9f, false);
+
+            // 3. Карточка полей (Логин + Юзернейм)
+            using (GraphicsPath fp = MakeRoundRect(_fieldsCardRect, 15f))
+            using (SolidBrush fbr = new SolidBrush(_cardBg))
+            using (Pen fpen = new Pen(_cardBorder, 1f))
+            {
+                g.FillPath(fbr, fp);
+                g.DrawPath(fpen, fp);
+            }
+
+            // Поле 1: Логин
+            using (Font lf = new Font("Segoe UI", 8.8f, FontStyle.Bold))
+            using (SolidBrush lb = new SolidBrush(_fg))
+                g.DrawString(_isLoginProfile ? "Имя профиля (логин)" : "Имя профиля", lf, lb, 38, 188);
+
+            if (_isLoginProfile && _loginNextChangeMs > 0)
+                DrawCooldownBadge(g, "Через " + AuthService.FormatCooldownRemaining(_loginNextChangeMs), 430, 186);
+
+            DrawInputShell(g, _nameInputRect, _nameFocused, _nameCanEdit);
+            string nameHint = _isLoginProfile
+                ? (_loginNextChangeMs > 0
+                    ? ("Доступно после " + AuthService.FormatNextChangeDateLocal(_loginNextChangeMs))
+                    : "Латиница, цифры, точка или _ (3–10 симв.). Раз в 7 дней.")
+                : "Отображается в браузере и профиле.";
+            using (Font hf = new Font("Segoe UI", 7.8f))
+            using (SolidBrush hb = new SolidBrush(_muted))
+                g.DrawString(nameHint, hf, hb, 38, 254);
+
+            // Разделитель внутри карточки
+            using (Pen dp = new Pen(_divider, 1f))
+                g.DrawLine(dp, 38, 276, 430, 276);
+
+            // Поле 2: Юзернейм
+            using (Font lf = new Font("Segoe UI", 8.8f, FontStyle.Bold))
+            using (SolidBrush lb = new SolidBrush(_fg))
+                g.DrawString("Юзернейм", lf, lb, 38, 288);
+            using (Font sf2 = new Font("Segoe UI", 8.2f))
+            using (SolidBrush sb2 = new SolidBrush(_muted))
+                g.DrawString("для чатов и приветствия", sf2, sb2, 108, 289);
+
+            if (_nextChangeMs > 0)
+                DrawCooldownBadge(g, "Через " + AuthService.FormatCooldownRemaining(_nextChangeMs), 430, 286);
+
+            DrawInputShell(g, _userInputRect, _userFocused, _userCanEdit);
+            // Префикс @ внутри поля юзернейма
+            Rectangle atBadge = new Rectangle(_userInputRect.X + 4, _userInputRect.Y + 4, 26, _userInputRect.Height - 8);
+            using (GraphicsPath ap = MakeRoundRect(atBadge, 7f))
+            using (SolidBrush ab = new SolidBrush(Color.FromArgb(_dark ? 42 : 24, _accent)))
+                g.FillPath(ab, ap);
+            using (Font af = new Font("Segoe UI", 10.5f, FontStyle.Bold))
+            using (SolidBrush atb = new SolidBrush(_accent))
+            using (StringFormat asf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                g.DrawString("@", af, atb, atBadge, asf);
+
+            string userHint = _nextChangeMs > 0
+                ? ("Доступно после " + AuthService.FormatNextChangeDateLocal(_nextChangeMs))
+                : "Латиница, цифры, точка или _ (3–24 симв.). Раз в 7 дней.";
+            using (Font hf = new Font("Segoe UI", 7.8f))
+            using (SolidBrush hb = new SolidBrush(_muted))
+                g.DrawString(userHint, hf, hb, 38, 354);
+
+            // 4. Ошибка (только если есть)
+            if (!string.IsNullOrEmpty(_errorText))
+            {
+                using (GraphicsPath ep = MakeRoundRect(_errRect, 8f))
+                using (SolidBrush eb = new SolidBrush(_dark ? Color.FromArgb(62, 239, 68, 68) : Color.FromArgb(30, 220, 38, 38)))
+                using (Pen epen = new Pen(Color.FromArgb(130, 239, 68, 68), 1f))
+                {
+                    g.FillPath(eb, ep);
+                    g.DrawPath(epen, ep);
+                }
+                using (Font ef = new Font("Segoe UI", 8.2f, FontStyle.Bold))
+                using (SolidBrush etb = new SolidBrush(_dark ? Color.FromArgb(254, 202, 202) : Color.FromArgb(185, 28, 28)))
+                using (StringFormat esf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter })
+                    g.DrawString(_errorText, ef, etb, _errRect, esf);
+            }
+
+            // 5. Нижняя панель кнопок
+            using (Pen fdp = new Pen(_divider, 1f))
+                g.DrawLine(fdp, 20, 418, DlgW - 20, 418);
+
+            Color delBg = _dark ? Color.FromArgb(48, 239, 68, 68) : Color.FromArgb(254, 226, 226);
+            Color delHover = _dark ? Color.FromArgb(76, 239, 68, 68) : Color.FromArgb(254, 202, 202);
+            Color delFg = _dark ? Color.FromArgb(252, 165, 165) : Color.FromArgb(185, 28, 28);
+            DrawPillButton(g, _delBtnRect, "Удалить аккаунт", _hoverId == "delete", _pressId == "delete", delBg, delHover, delFg, Color.FromArgb(120, 239, 68, 68), 10f, 8.8f, true);
+
+            DrawPillButton(g, _cancelBtnRect, "Отмена", _hoverId == "cancel", _pressId == "cancel", _secBtnBg, _secBtnHover, _fg, Color.Transparent, 10f, 9f, false);
+
+            Color saveHover = Mix(_accent, Color.White, 0.14f);
+            DrawPillButton(g, _saveBtnRect, "Сохранить", _hoverId == "save", _pressId == "save", _accent, saveHover, Color.White, Color.Transparent, 10f, 9.2f, true);
+
+            // 7. Оверлей подтверждения удаления
+            if (_confirmDeleteMode)
+                DrawDeleteConfirmOverlay(g);
+
+            // Внешняя тонкая рамка окна
+            using (GraphicsPath bp = MakeRoundRect(new RectangleF(0.6f, 0.6f, Width - 1.8f, Height - 1.8f), CardRadius))
+            using (Pen bpen = new Pen(_dark ? Color.FromArgb(62, 66, 84) : Color.FromArgb(208, 215, 228), 1.1f))
+                g.DrawPath(bpen, bp);
+        }
+
+        private void DrawDeleteConfirmOverlay(Graphics g)
+        {
+            using (GraphicsPath bgp = MakeRoundRect(new RectangleF(0, 0, Width, Height), CardRadius))
+            using (SolidBrush ov = new SolidBrush(Color.FromArgb(_dark ? 185 : 135, 10, 11, 16)))
+                g.FillPath(ov, bgp);
+
+            using (GraphicsPath cp = MakeRoundRect(_cfCardRect, 16f))
+            using (SolidBrush cb = new SolidBrush(_cardBg))
+            using (Pen cpen = new Pen(Color.FromArgb(120, 239, 68, 68), 1.2f))
+            {
+                g.FillPath(cb, cp);
+                g.DrawPath(cpen, cp);
+            }
+
+            Rectangle warnCircle = new Rectangle(_cfCardRect.X + (_cfCardRect.Width - 46) / 2, _cfCardRect.Y + 20, 46, 46);
+            using (SolidBrush wcb = new SolidBrush(Color.FromArgb(_dark ? 54 : 30, 239, 68, 68)))
+                g.FillEllipse(wcb, warnCircle);
+            using (Font wf = new Font("Segoe UI", 18f, FontStyle.Bold))
+            using (SolidBrush wb = new SolidBrush(Color.FromArgb(248, 113, 113)))
+            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                g.DrawString("!", wf, wb, warnCircle, sf);
+
+            string label = !string.IsNullOrEmpty(_profile.Email) ? _profile.Email : (_profile.Name ?? "аккаунт");
+            using (Font tf = new Font("Segoe UI", 12.2f, FontStyle.Bold))
+            using (SolidBrush tb = new SolidBrush(_fg))
+            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center })
+                g.DrawString("Удалить аккаунт?", tf, tb, new RectangleF(_cfCardRect.X + 20, _cfCardRect.Y + 74, _cfCardRect.Width - 40, 26), sf);
+
+            using (Font df = new Font("Segoe UI", 8.8f))
+            using (SolidBrush db = new SolidBrush(_muted))
+            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center })
+                g.DrawString("«" + label + "»\nбудет удалён с этого устройства.\nЭто действие нельзя отменить.", df, db, new RectangleF(_cfCardRect.X + 20, _cfCardRect.Y + 104, _cfCardRect.Width - 40, 56), sf);
+
+            DrawPillButton(g, _cfCancelRect, "Отмена", _hoverId == "cf_cancel", _pressId == "cf_cancel", _secBtnBg, _secBtnHover, _fg, Color.Transparent, 10f, 9.2f, false);
+            DrawPillButton(g, _cfDeleteRect, "Удалить", _hoverId == "cf_delete", _pressId == "cf_delete", Color.FromArgb(220, 38, 38), Color.FromArgb(239, 68, 68), Color.White, Color.Transparent, 10f, 9.2f, true);
+        }
+
+        private void DrawInputShell(Graphics g, Rectangle r, bool focused, bool enabled)
+        {
+            using (GraphicsPath ip = MakeRoundRect(r, 10f))
+            {
+                using (SolidBrush ib = new SolidBrush(enabled ? _inputBg : (_dark ? Color.FromArgb(24, 25, 32) : Color.FromArgb(236, 239, 245))))
+                    g.FillPath(ib, ip);
+                Color bc = focused ? _accent : _inputBorder;
+                float bw = focused ? 1.6f : 1f;
+                using (Pen ipen = new Pen(bc, bw))
+                    g.DrawPath(ipen, ip);
+            }
+        }
+
+        private void DrawCooldownBadge(Graphics g, string text, int rightX, int topY)
+        {
+            using (Font cf = new Font("Segoe UI", 7.4f, FontStyle.Bold))
+            {
+                SizeF sz = g.MeasureString(text, cf);
+                RectangleF rect = new RectangleF(rightX - sz.Width - 14, topY, sz.Width + 14, 18);
+                using (GraphicsPath cp = MakeRoundRect(rect, 9f))
+                using (SolidBrush cb = new SolidBrush(_dark ? Color.FromArgb(46, 245, 158, 11) : Color.FromArgb(30, 217, 119, 6)))
+                    g.FillPath(cb, cp);
+                using (SolidBrush ctb = new SolidBrush(_dark ? Color.FromArgb(252, 211, 77) : Color.FromArgb(180, 83, 9)))
+                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    g.DrawString(text, cf, ctb, rect, sf);
+            }
+        }
+
+        private static void DrawPillButton(Graphics g, Rectangle r, string text, bool hover, bool pressed, Color bg, Color bgHover, Color fg, Color border, float radius, float fontSize, bool bold)
+        {
+            Rectangle rr = pressed ? new Rectangle(r.X, r.Y + 1, r.Width, r.Height) : r;
+            using (GraphicsPath bp = MakeRoundRect(rr, radius))
+            {
+                using (SolidBrush br = new SolidBrush(hover ? bgHover : bg))
+                    g.FillPath(br, bp);
+                if (border.A > 0)
+                {
+                    using (Pen pen = new Pen(border, 1f))
+                        g.DrawPath(pen, bp);
+                }
+            }
+            using (Font f = new Font("Segoe UI", fontSize, bold ? FontStyle.Bold : FontStyle.Regular))
+            using (SolidBrush tb = new SolidBrush(fg))
+            using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                g.DrawString(text, f, tb, rr, sf);
+        }
+
+        private static Color Mix(Color a, Color b, float t)
+        {
+            if (t < 0f) t = 0f;
+            if (t > 1f) t = 1f;
+            return Color.FromArgb(
+                a.A + (int)((b.A - a.A) * t),
+                a.R + (int)((b.R - a.R) * t),
+                a.G + (int)((b.G - a.G) * t),
+                a.B + (int)((b.B - a.B) * t));
+        }
+
+        private static GraphicsPath MakeRoundRect(RectangleF r, float radius)
+        {
+            GraphicsPath path = new GraphicsPath();
+            float d = radius * 2f;
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            path.AddArc(r.X, r.Y, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _avatarBox != null && _avatarBox.Image != null)
+            if (disposing)
             {
-                Image im = _avatarBox.Image;
-                _avatarBox.Image = null;
-                im.Dispose();
+                if (_fadeTimer != null) { _fadeTimer.Stop(); _fadeTimer.Dispose(); _fadeTimer = null; }
+                if (_avatarBmp != null) { _avatarBmp.Dispose(); _avatarBmp = null; }
             }
             base.Dispose(disposing);
         }

@@ -226,11 +226,16 @@ namespace TerraLume
         };
         public static readonly string[] AllowedBgStyles = new string[]
         {
-            "glow", "aurora", "sunset", "mesh", "dots", "grid", "waves", "solid", "live", "image"
+            "glow", "aurora", "sunset", "mesh", "dots", "grid", "waves", "solid",
+            "spotlight", "horizon", "diagonal", "rings", "blueprint", "stripes",
+            "hex", "cosmos", "emerald", "crimson", "ocean", "paper",
+            "live", "image"
         };
         public static readonly string[] AllowedLiveWallpapers = new string[]
         {
-            "stars", "nebula", "rain", "particles", "matrix", "sakura", "aurora_live", "ocean_live"
+            "stars", "nebula", "rain", "particles", "matrix", "sakura", "aurora_live", "ocean_live",
+            "snow", "fireflies", "bubbles", "meteors", "bokeh", "hex_live", "tunnel", "confetti",
+            "ember", "radar", "net_grid", "equalizer"
         };
 
         public static bool DetectSystemDark()
@@ -295,7 +300,7 @@ namespace TerraLume
             return s.ToUpperInvariant();
         }
 
-        private static bool IsAllowed(string val, string[] allowed)
+        public static bool IsAllowed(string val, string[] allowed)
         {
             for (int i = 0; i < allowed.Length; i++)
                 if (string.Equals(val, allowed[i], StringComparison.OrdinalIgnoreCase)) return true;
