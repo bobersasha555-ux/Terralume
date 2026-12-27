@@ -172,8 +172,36 @@ namespace TerraLume
         private readonly Timer _chatPollTimer;
         private readonly Timer _mediaTimer;
         private BrowserTab _mediaTab;
+        private BrowserTab _stageDockedTab;
         private bool _mediaDismissed;
         private bool _mediaPollBusy;
+        private bool _mediaIsVideo;
+        private bool _plStageCollapsed;
+        private bool _stageVisibleFromHome;
+        private bool _stageOverlayBlocked;
+        private bool _stageHasNormRect;
+        private double _stageNormX;
+        private double _stageNormY;
+        private double _stageNormW;
+        private double _stageNormH;
+        private Rectangle _stageLastBounds;
+        private Panel _stageHdr;
+        private Label _stageHdrLbl;
+        private Button _stagePipBtn;
+        private Button _stageTogBtn;
+        private bool _stageHdrDragging;
+        private bool _stageHdrMoved;
+        private Point _stageHdrDragStartScreen;
+        private Point _stageHdrStartLoc;
+        private bool _stageFreeActive;
+        private Timer _stageSnapAnimTimer;
+        private readonly System.Diagnostics.Stopwatch _stageSnapSw = new System.Diagnostics.Stopwatch();
+        private Point _stageSnapFrom;
+        private Point _stageSnapTo;
+        private string _stageSnapCorner = "center";
+        private string _stageSiteLabel = "Видео";
+        private string _stageLastHotCorner = "";
+        private int _stageHdrH = 30;
         private readonly NotifyIcon _trayIcon;
         private long _lastNotifiedMsgId;
         private readonly Dictionary<string, string> _pendingJpgSaves = new Dictionary<string, string>();
@@ -191,8 +219,26 @@ namespace TerraLume
         private readonly string _startArg;
         private bool _closing;
         private bool _isFullscreen;
+        private bool _isVideoFullscreen;
+        private bool _preVidFsWasF11;
+        private FormWindowState _preVidFsWindowState = FormWindowState.Normal;
+        private Rectangle _preVidFsBounds;
+        private bool _preVidFsTabStripVis = true;
+        private bool _preVidFsSearchRowVis = true;
+        private bool _preVidFsPinnedBarVis = true;
+        private bool _preVidFsLoadBarVis = true;
+        private bool _preVidFsAiRailVis = true;
+        private bool _preVidFsAiPanelVis;
+        private bool _preVidFsAiSplitterVis;
+        private bool _preVidFsVpnPanelVis;
         [DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+        [DllImport("user32.dll")]
+        private static extern IntPtr BeginDeferWindowPos(int nNumWindows);
+        [DllImport("user32.dll")]
+        private static extern IntPtr DeferWindowPos(IntPtr hWinPosInfo, IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+        [DllImport("user32.dll")]
+        private static extern bool EndDeferWindowPos(IntPtr hWinPosInfo);
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_NOZORDER = 0x0004;
@@ -648,13 +694,14 @@ namespace TerraLume
                         _suggestPopup.HideNoFocus();
                 }));
             };
-            Resize += delegate { _suggestPopup.HideNoFocus(); UpdateMaximizedPadding(); };
+            Resize += delegate { _suggestPopup.HideNoFocus(); UpdateMaximizedPadding(); UpdateDockedStageBounds(); };
             FormClosing += delegate
             {
                 _closing = true;
                 try { Microsoft.Win32.SystemEvents.UserPreferenceChanged -= OnSystemPrefChanged; } catch { }
                 try { _chatPollTimer.Stop(); _chatPollTimer.Dispose(); } catch { }
                 try { _mediaTimer.Stop(); _mediaTimer.Dispose(); } catch { }
+                try { if (_stageSnapAnimTimer != null) { _stageSnapAnimTimer.Stop(); _stageSnapAnimTimer.Dispose(); _stageSnapAnimTimer = null; } } catch { }
                 try { if (_openAnimTimer != null) { _openAnimTimer.Stop(); _openAnimTimer.Dispose(); _openAnimTimer = null; } } catch { }
                 try { _trayIcon.Visible = false; _trayIcon.Dispose(); } catch { }
                 _suggestPopup.HideNoFocus();
@@ -722,7 +769,7 @@ namespace TerraLume
 
         private void UpdateMaximizedPadding()
         {
-            if (_isFullscreen)
+            if (_isFullscreen || _isVideoFullscreen)
             {
                 _tabStrip.SetMaximized(true);
                 Padding = Padding.Empty;
@@ -741,6 +788,16 @@ namespace TerraLume
 
         private void SetFullscreen(bool enable)
         {
+            if (_isVideoFullscreen)
+            {
+                BrowserTab ct = CurrentTab();
+                SetVideoFullscreen(false);
+                if (ct != null && ct.Ready && !ct.View.IsDisposed)
+                {
+                    try { ct.View.CoreWebView2.ExecuteScriptAsync("if(document.fullscreenElement)document.exitFullscreen().catch(function(){});"); } catch { }
+                }
+                if (!enable) return;
+            }
             if (_isFullscreen == enable) return;
             _suggestPopup.HideNoFocus();
             if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
@@ -766,6 +823,77 @@ namespace TerraLume
                     Bounds = _preFsBounds;
                 WindowState = _preFsWindowState;
                 UpdateMaximizedPadding();
+                LayoutSearchRow();
+                PerformLayout();
+            }
+        }
+
+        private void SetVideoFullscreen(bool enable)
+        {
+            if (_isVideoFullscreen == enable) return;
+            _suggestPopup.HideNoFocus();
+            if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
+            if (_profilePopover != null) _profilePopover.HideImmediate();
+
+            if (enable)
+            {
+                UndockMediaStage(true);
+                _preVidFsWasF11 = _isFullscreen;
+                _preVidFsWindowState = WindowState;
+                _preVidFsBounds = (WindowState == FormWindowState.Normal) ? Bounds : RestoreBounds;
+                _preVidFsTabStripVis = _tabStrip.Visible;
+                _preVidFsSearchRowVis = _searchRow.Visible;
+                _preVidFsPinnedBarVis = _pinnedBar.Visible;
+                _preVidFsLoadBarVis = _loadBarBg.Visible;
+                _preVidFsAiRailVis = _aiRail.Visible;
+                _preVidFsAiPanelVis = _aiPanel.Visible;
+                _preVidFsAiSplitterVis = _aiSplitter.Visible;
+                _preVidFsVpnPanelVis = _vpnPanel.Visible;
+
+                _isVideoFullscreen = true;
+                _tabStrip.Visible = false;
+                _searchRow.Visible = false;
+                _pinnedBar.Visible = false;
+                _loadBarBg.Visible = false;
+                _aiRail.Visible = false;
+                _aiPanel.Visible = false;
+                _aiSplitter.Visible = false;
+                _vpnPanel.Visible = false;
+
+                Padding = Padding.Empty;
+                if (WindowState != FormWindowState.Normal)
+                    WindowState = FormWindowState.Normal;
+                Bounds = Screen.FromControl(this).Bounds;
+                PerformLayout();
+                BrowserTab fsTab = CurrentTab();
+                if (fsTab != null) TryBoostTabVideoQualityAsync(fsTab, true);
+            }
+            else
+            {
+                _isVideoFullscreen = false;
+                _tabStrip.Visible = !_showingWelcome && _preVidFsTabStripVis;
+                _searchRow.Visible = !_showingWelcome && _preVidFsSearchRowVis;
+                _pinnedBar.Visible = !_showingWelcome && _cfg.ShowPinnedBar && _preVidFsPinnedBarVis;
+                _loadBarBg.Visible = !_showingWelcome && _preVidFsLoadBarVis;
+                _aiRail.Visible = !_showingWelcome && _cfg.ShowAiRail && _preVidFsAiRailVis;
+                _aiPanel.Visible = !_showingWelcome && _cfg.ShowAiRail && _preVidFsAiPanelVis;
+                _aiSplitter.Visible = !_showingWelcome && _cfg.ShowAiRail && _preVidFsAiSplitterVis;
+                _vpnPanel.Visible = !_showingWelcome && _preVidFsVpnPanelVis;
+
+                if (_preVidFsWasF11)
+                {
+                    _isFullscreen = true;
+                    Padding = Padding.Empty;
+                    Bounds = Screen.FromControl(this).Bounds;
+                }
+                else
+                {
+                    if (_preVidFsBounds.Width > 200 && _preVidFsBounds.Height > 150)
+                        Bounds = _preVidFsBounds;
+                    WindowState = _preVidFsWindowState;
+                    UpdateMaximizedPadding();
+                }
+                EnsureLeftDockOrder();
                 LayoutSearchRow();
                 PerformLayout();
             }
@@ -917,7 +1045,7 @@ namespace TerraLume
                 m.Result = IntPtr.Zero;
                 return;
             }
-            if (m.Msg == WM_NCHITTEST && !_isFullscreen && WindowState == FormWindowState.Normal)
+            if (m.Msg == WM_NCHITTEST && !_isFullscreen && !_isVideoFullscreen && WindowState == FormWindowState.Normal)
             {
                 base.WndProc(ref m);
                 int lp = m.LParam.ToInt32();
@@ -1001,6 +1129,7 @@ namespace TerraLume
             // Прогреваем TLS-соединение для быстрых подсказок в фоне (0 мс задержки старта)
             AutocompleteService.WarmUp();
             SearchEngine.WarmUp();
+            ProxyGeneratorClient.WarmUpInBackground();
             AutoUpdater.CheckInBackground(this, false);
             try
             {
@@ -1009,7 +1138,16 @@ namespace TerraLume
                     "TerraLume", "webview2_profile");
                 Directory.CreateDirectory(userData);
                 CoreWebView2EnvironmentOptions opts = new CoreWebView2EnvironmentOptions(
-                    "--disable-features=msEdgeSidebarV2,TranslateUI,OptimizationHints --proxy-server=http://127.0.0.1:" + _proxyBridge.Port + " --proxy-bypass-list=<-loopback>");
+                    "--disable-features=msEdgeSidebarV2,TranslateUI,OptimizationHints"
+                    + " --enable-gpu-rasterization"
+                    + " --enable-zero-copy"
+                    + " --ignore-gpu-blocklist"
+                    + " --enable-hardware-overlays=single-fullscreen,single-on-top,underlay"
+                    + " --enable-features=D3D11VideoDecoder,PlatformHEVCDecoderSupport"
+                    + " --disable-background-media-suspend"
+                    + " --disable-renderer-backgrounding"
+                    + " --proxy-server=http://127.0.0.1:" + _proxyBridge.Port
+                    + " --proxy-bypass-list=<-loopback>");
                 _env = await CoreWebView2Environment.CreateAsync(null, userData, opts);
                 _aiPanel.SetEnvironment(_env);
                 _vpnPanel.SetEnvironment(_env);
@@ -1660,6 +1798,8 @@ namespace TerraLume
 
         private void PushMediaInactive()
         {
+            _mediaIsVideo = false;
+            UndockMediaStage(true);
             if (!_homeReady || _homeView == null || _homeView.IsDisposed) return;
             try
             {
@@ -1675,14 +1815,19 @@ namespace TerraLume
 
             // Ищем активную вкладку со звуком (Яндекс Музыка, YouTube, VK и т.д.)
             if (_mediaTab != null && (!_tabs.Contains(_mediaTab) || !_mediaTab.Ready || _mediaTab.View.IsDisposed))
+            {
+                UndockMediaStage(false);
                 _mediaTab = null;
+            }
 
             bool curPlaying = false;
             if (_mediaTab != null)
             {
                 try { curPlaying = _mediaTab.View.CoreWebView2.IsDocumentPlayingAudio; } catch { curPlaying = false; }
             }
-            if (!curPlaying)
+            // Если текущая медиа-вкладка уже пристыкована с видео и просто стоит на паузе — не отпускаем её
+            bool keepDockedPaused = (_mediaTab != null && _mediaIsVideo && _stageDockedTab == _mediaTab && !_mediaDismissed && _homeView.Visible);
+            if (!curPlaying && !keepDockedPaused)
             {
                 for (int i = 0; i < _tabs.Count; i++)
                 {
@@ -1693,6 +1838,7 @@ namespace TerraLume
                         {
                             if (t.View.CoreWebView2.IsDocumentPlayingAudio)
                             {
+                                if (_mediaTab != t) UndockMediaStage(true);
                                 _mediaTab = t;
                                 _mediaDismissed = false;
                                 curPlaying = true;
@@ -1706,6 +1852,7 @@ namespace TerraLume
 
             if (_mediaTab == null || _mediaDismissed || !_homeView.Visible)
             {
+                UndockMediaStage(true);
                 if (_mediaTab == null || _mediaDismissed)
                     PushMediaInactive();
                 return;
@@ -1722,9 +1869,12 @@ namespace TerraLume
                     + "var img='';if(ms&&ms.artwork&&ms.artwork.length){img=ms.artwork[ms.artwork.length-1].src||'';}"
                     + "var els=document.querySelectorAll('audio,video');var best=null;"
                     + "for(var i=0;i<els.length;i++){var e=els[i];if(!e.paused&&e.readyState>0){best=e;break;}if(!best||(isFinite(e.duration)&&e.duration>(best.duration||0)))best=e;}"
+                    + "window.__tlActiveVid=(best&&best.tagName==='VIDEO')?best:null;"
                     + "var cur=best?(best.currentTime||0):0;var dur=(best&&isFinite(best.duration))?best.duration:0;var vol=best?(typeof best.volume==='number'?best.volume:1):1;var paused=best?!!best.paused:true;"
+                    + "var isVid=!!(best&&best.tagName==='VIDEO'&&best.videoWidth>0&&best.videoHeight>0);"
+                    + "if(isVid&&!img){try{var pt=best.getAttribute('poster')||'';if(pt)img=new URL(pt,location.href).href;else{var ym=location.href.match(/(?:youtube\\.com\\/(?:watch\\?.*v=|shorts\\/)|youtu\\.be\\/)([A-Za-z0-9_-]{11})/i);if(ym)img='https://i.ytimg.com/vi/'+ym[1]+'/mqdefault.jpg';}}catch(_){}}"
                     + "if(!t){t=(document.title||'').replace(/\\s*[—–\\-|]\\s*(Яндекс Музыка|Yandex Music|YouTube|Spotify|VK.*|SoundCloud)$/i,'').trim();}"
-                    + "return {title:t,artist:ar,artwork:img,cur:cur,dur:dur,vol:vol,paused:paused,hasEl:!!best};"
+                    + "return {title:t,artist:ar,artwork:img,isVideo:isVid,cur:cur,dur:dur,vol:vol,paused:paused,hasEl:!!best};"
                     + "}catch(_){return null;}})()";
                 string raw = await target.View.CoreWebView2.ExecuteScriptAsync(probe);
                 if (_closing || IsDisposed || _mediaTab != target || !_homeReady || _homeView == null || _homeView.IsDisposed)
@@ -1744,6 +1894,9 @@ namespace TerraLume
                 bool paused = true;
                 object oPaused;
                 if (info.TryGetValue("paused", out oPaused) && oPaused is bool) paused = (bool)oPaused;
+                bool isVideo = false;
+                object oVid;
+                if (info.TryGetValue("isVideo", out oVid) && oVid is bool) isVideo = (bool)oVid;
                 bool playingNow = curPlaying || (hasEl && !paused);
 
                 bool isMuted = false;
@@ -1757,11 +1910,21 @@ namespace TerraLume
                 if (info.TryGetValue("dur", out oDur) && oDur != null) try { dur = Convert.ToDouble(oDur); } catch { }
                 if (info.TryGetValue("vol", out oVol) && oVol != null) try { vol = Convert.ToDouble(oVol); } catch { }
 
+                string siteLabel = GetMediaSiteLabel(target.LogicalUrl);
+                _stageSiteLabel = siteLabel;
+                if (_stageHdrLbl != null && !_stageHdrLbl.IsDisposed)
+                    _stageHdrLbl.Text = "⠿  " + siteLabel + " · Открыть вкладку ↗";
+                _mediaIsVideo = isVideo;
+                SyncMediaStage(true);
+                if (isVideo)
+                    TryBoostTabVideoQualityAsync(target, false);
+
                 Dictionary<string, object> payload = new Dictionary<string, object>();
                 payload["type"] = "media_state";
                 payload["active"] = true;
                 payload["playing"] = playingNow;
                 payload["muted"] = isMuted;
+                payload["isVideo"] = isVideo;
                 payload["title"] = string.IsNullOrEmpty(title) ? target.Title : title;
                 payload["artist"] = artist;
                 payload["artwork"] = artwork;
@@ -1778,11 +1941,555 @@ namespace TerraLume
             }
         }
 
+        private Rectangle ComputeStagePixelRect()
+        {
+            if (!_stageHasNormRect || _homeView == null || _homeView.IsDisposed) return Rectangle.Empty;
+            int hw = _homeView.Width;
+            int hh = _homeView.Height;
+            if (hw < 80 || hh < 80) return Rectangle.Empty;
+            int x = _homeView.Left + (int)Math.Round(_stageNormX * hw);
+            int y = _homeView.Top + (int)Math.Round(_stageNormY * hh);
+            int w = (int)Math.Round(_stageNormW * hw);
+            int h = (int)Math.Round(_stageNormH * hh);
+            if (w < 80 || h < 45) return Rectangle.Empty;
+            return new Rectangle(x, y, w, h);
+        }
+
+        private static void ApplyRoundedStageRegion(Control c, int radius)
+        {
+            if (c == null || c.IsDisposed) return;
+            int w = c.Width, h = c.Height;
+            if (w < 8 || h < 8) return;
+            int r = Math.Min(radius, Math.Min(w / 2, h / 2));
+            int d = r * 2;
+            System.Drawing.Drawing2D.GraphicsPath path = new System.Drawing.Drawing2D.GraphicsPath();
+            path.AddLine(0, 0, w, 0);
+            path.AddLine(w, 0, w, h - r);
+            path.AddArc(w - d, h - d, d, d, 0, 90);
+            path.AddLine(w - r, h, r, h);
+            path.AddArc(0, h - d, d, d, 90, 90);
+            path.CloseFigure();
+            Region old = c.Region;
+            c.Region = new Region(path);
+            path.Dispose();
+            if (old != null) old.Dispose();
+        }
+
+        private int StageScale(int px)
+        {
+            return (int)Math.Round(px * (DeviceDpi / 96.0));
+        }
+
+        private static void ApplyTopRoundedRegion(Control c, int radius)
+        {
+            if (c == null || c.IsDisposed) return;
+            int w = c.Width, h = c.Height;
+            if (w < 8 || h < 8) return;
+            int r = Math.Min(radius, Math.Min(w / 2, h));
+            int d = r * 2;
+            System.Drawing.Drawing2D.GraphicsPath path = new System.Drawing.Drawing2D.GraphicsPath();
+            path.AddArc(0, 0, d, d, 180, 90);
+            path.AddArc(w - d, 0, d, d, 270, 90);
+            path.AddLine(w, h, 0, h);
+            path.CloseFigure();
+            Region old = c.Region;
+            c.Region = new Region(path);
+            path.Dispose();
+            if (old != null) old.Dispose();
+        }
+
+        private void EnsureStageHeaderCreated()
+        {
+            if (_stageHdr != null && !_stageHdr.IsDisposed) return;
+            _stageHdrH = StageScale(30);
+            _stageHdr = new Panel
+            {
+                Height = _stageHdrH,
+                BackColor = Color.FromArgb(16, 17, 22),
+                Visible = false,
+                Cursor = Cursors.SizeAll
+            };
+
+            _stageTogBtn = new Button
+            {
+                Text = "⌄",
+                FlatStyle = FlatStyle.Flat,
+                Width = StageScale(24),
+                Height = StageScale(22),
+                BackColor = Color.FromArgb(38, 40, 48),
+                ForeColor = Color.White,
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _stageTogBtn.FlatAppearance.BorderSize = 0;
+            _stageTogBtn.FlatAppearance.MouseOverBackColor = Color.FromArgb(68, 72, 86);
+            _stageTogBtn.Click += delegate
+            {
+                _plStageCollapsed = true;
+                UndockMediaStage(true);
+                if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+                {
+                    try { _homeView.CoreWebView2.ExecuteScriptAsync("if(window.tlSetStageHidden)window.tlSetStageHidden(true);"); } catch { }
+                }
+            };
+
+            _stagePipBtn = new Button
+            {
+                Text = "⧉",
+                FlatStyle = FlatStyle.Flat,
+                Width = StageScale(24),
+                Height = StageScale(22),
+                BackColor = Color.FromArgb(38, 40, 48),
+                ForeColor = Color.White,
+                Font = new Font("Segoe UI", 9f),
+                Cursor = Cursors.Hand,
+                TabStop = false
+            };
+            _stagePipBtn.FlatAppearance.BorderSize = 0;
+            _stagePipBtn.FlatAppearance.MouseOverBackColor = Color.FromArgb(68, 72, 86);
+            _stagePipBtn.Click += delegate { HandleMediaCommandAsync("pip", 0); };
+
+            _stageHdrLbl = new Label
+            {
+                Text = "⠿  Видео · Открыть вкладку ↗",
+                ForeColor = Color.FromArgb(228, 232, 238),
+                BackColor = Color.Transparent,
+                Font = new Font("Segoe UI", 8.75f, FontStyle.Bold),
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Cursor = Cursors.SizeAll
+            };
+
+            EventHandler layoutHdr = delegate
+            {
+                if (_stageHdr == null || _stageHdr.IsDisposed) return;
+                int bh = _stageTogBtn.Height;
+                int by = (_stageHdr.Height - bh) / 2;
+                int padR = StageScale(6);
+                int gap = StageScale(4);
+                _stageTogBtn.Location = new Point(_stageHdr.Width - padR - _stageTogBtn.Width, by);
+                _stagePipBtn.Location = new Point(_stageTogBtn.Left - gap - _stagePipBtn.Width, by);
+                _stageHdrLbl.Location = new Point(StageScale(10), 0);
+                _stageHdrLbl.Size = new Size(Math.Max(40, _stagePipBtn.Left - StageScale(16)), _stageHdr.Height);
+                ApplyTopRoundedRegion(_stageHdr, 14);
+                ApplyTopRoundedRegion(_stageTogBtn, 11);
+                ApplyTopRoundedRegion(_stagePipBtn, 11);
+            };
+            _stageHdr.Resize += layoutHdr;
+
+            MouseEventHandler onDown = delegate (object s, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left || _stageDockedTab == null || _stageHdr == null) return;
+                if (_stageSnapAnimTimer != null && _stageSnapAnimTimer.Enabled)
+                {
+                    _stageSnapAnimTimer.Stop();
+                    _stageFreeActive = false;
+                }
+                _stageHdrDragging = true;
+                _stageHdrMoved = false;
+                _stageHdrDragStartScreen = Cursor.Position;
+                _stageHdrStartLoc = _stageHdr.Location;
+                _stageLastHotCorner = "";
+                Control cap = s as Control;
+                if (cap != null) cap.Capture = true;
+            };
+            MouseEventHandler onMove = delegate (object s, MouseEventArgs e)
+            {
+                if (!_stageHdrDragging || _stageDockedTab == null || _stageDockedTab.View.IsDisposed || _stageHdr == null) return;
+                Point cur = Cursor.Position;
+                int dx = cur.X - _stageHdrDragStartScreen.X;
+                int dy = cur.Y - _stageHdrDragStartScreen.Y;
+                if (!_stageHdrMoved)
+                {
+                    if (Math.Sqrt(dx * dx + dy * dy) < 5.0) return;
+                    _stageHdrMoved = true;
+                    _stageFreeActive = true;
+                    NotifyHtmlDragState(true);
+                }
+                int totalH = _stageHdr.Height + _stageDockedTab.View.Height;
+                int maxX = Math.Max(6, _contentHost.ClientSize.Width - _stageHdr.Width - 6);
+                int maxY = Math.Max(6, _contentHost.ClientSize.Height - totalH - 6);
+                int nx = Math.Max(6, Math.Min(maxX, _stageHdrStartLoc.X + dx));
+                int ny = Math.Max(6, Math.Min(maxY, _stageHdrStartLoc.Y + dy));
+                MoveStagePairAtomic(nx, ny);
+                NotifyHtmlDragHighlight(nx + _stageHdr.Width / 2, ny + totalH / 2);
+            };
+            MouseEventHandler onUp = delegate (object s, MouseEventArgs e)
+            {
+                if (!_stageHdrDragging) return;
+                _stageHdrDragging = false;
+                Control cap = s as Control;
+                if (cap != null) cap.Capture = false;
+                if (!_stageHdrMoved)
+                {
+                    HandleMediaCommandAsync("open_tab", 0);
+                    return;
+                }
+                NotifyHtmlDragState(false);
+                if (_stageDockedTab == null || _stageDockedTab.View.IsDisposed || _stageHdr == null)
+                {
+                    _stageFreeActive = false;
+                    return;
+                }
+                int cardW = _stageHdr.Width;
+                int totalH = _stageHdr.Height + _stageDockedTab.View.Height;
+                string bestCor;
+                Point target = FindNearestCornerLocation(_stageHdr.Left, _stageHdr.Top, cardW, totalH, out bestCor);
+                StartStageSnapAnimation(_stageHdr.Location, target, bestCor);
+            };
+
+            _stageHdr.MouseDown += onDown;
+            _stageHdr.MouseMove += onMove;
+            _stageHdr.MouseUp += onUp;
+            _stageHdrLbl.MouseDown += onDown;
+            _stageHdrLbl.MouseMove += onMove;
+            _stageHdrLbl.MouseUp += onUp;
+
+            _stageHdr.Controls.Add(_stageHdrLbl);
+            _stageHdr.Controls.Add(_stagePipBtn);
+            _stageHdr.Controls.Add(_stageTogBtn);
+            _contentHost.Controls.Add(_stageHdr);
+        }
+
+        private void MoveStagePairAtomic(int x, int y)
+        {
+            if (_stageHdr == null || _stageHdr.IsDisposed || _stageDockedTab == null || _stageDockedTab.View == null || _stageDockedTab.View.IsDisposed)
+                return;
+            WebView2 v = _stageDockedTab.View;
+            int vy = y + _stageHdr.Height;
+            IntPtr hdwp = BeginDeferWindowPos(2);
+            if (hdwp != IntPtr.Zero)
+            {
+                hdwp = DeferWindowPos(hdwp, _stageHdr.Handle, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if (hdwp != IntPtr.Zero)
+                    hdwp = DeferWindowPos(hdwp, v.Handle, IntPtr.Zero, x, vy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                if (hdwp != IntPtr.Zero)
+                    EndDeferWindowPos(hdwp);
+            }
+            else
+            {
+                _stageHdr.Location = new Point(x, y);
+                v.Location = new Point(x, vy);
+            }
+        }
+
+        private void SyncStagePairBounds(int x, int y, int w, int vidH)
+        {
+            if (_stageHdr == null || _stageHdr.IsDisposed || _stageDockedTab == null || _stageDockedTab.View == null || _stageDockedTab.View.IsDisposed)
+                return;
+            _stageHdr.Location = new Point(x, y);
+            _stageDockedTab.View.Location = new Point(x, y + _stageHdr.Height);
+            _stageLastBounds = new Rectangle(x, y + _stageHdr.Height, w, vidH);
+        }
+
+        private Point FindNearestCornerLocation(int curX, int curY, int cardW, int cardH, out string bestCorner)
+        {
+            int hw = Math.Max(cardW + 20, _contentHost.ClientSize.Width);
+            int hh = Math.Max(cardH + 20, _contentHost.ClientSize.Height);
+            int m = StageScale(18);
+            int botC = StageScale(132);
+            int botCorner = (hw <= StageScale(1680)) ? botC : m;
+
+            string[] names = new string[] { "tl", "tr", "bl", "br", "center" };
+            Point[] pts = new Point[]
+            {
+                new Point(m, m),
+                new Point(Math.Max(m, hw - m - cardW), m),
+                new Point(m, Math.Max(m, hh - botCorner - cardH)),
+                new Point(Math.Max(m, hw - m - cardW), Math.Max(m, hh - botCorner - cardH)),
+                new Point(Math.Max(m, (hw - cardW) / 2), Math.Max(m, hh - botC - cardH))
+            };
+
+            double cx = curX + cardW / 2.0;
+            double cy = curY + cardH / 2.0;
+            double bestD = double.MaxValue;
+            int bestIdx = 4;
+            for (int i = 0; i < names.Length; i++)
+            {
+                double dx = cx - (pts[i].X + cardW / 2.0);
+                double dy = cy - (pts[i].Y + cardH / 2.0);
+                double d = dx * dx + dy * dy;
+                if (d < bestD) { bestD = d; bestIdx = i; }
+            }
+            bestCorner = names[bestIdx];
+            return pts[bestIdx];
+        }
+
+        private void StartStageSnapAnimation(Point from, Point to, string corner)
+        {
+            _stageSnapFrom = from;
+            _stageSnapTo = to;
+            _stageSnapCorner = corner;
+            _stageFreeActive = true;
+            if (_stageSnapAnimTimer == null)
+            {
+                _stageSnapAnimTimer = new Timer();
+                _stageSnapAnimTimer.Interval = 14;
+                _stageSnapAnimTimer.Tick += delegate
+                {
+                    if (_closing || IsDisposed || _stageDockedTab == null || _stageDockedTab.View.IsDisposed || _stageHdr == null || _stageHdr.IsDisposed)
+                    {
+                        _stageSnapAnimTimer.Stop();
+                        _stageFreeActive = false;
+                        return;
+                    }
+                    double p = _stageSnapSw.Elapsed.TotalMilliseconds / 260.0;
+                    if (p >= 1.0)
+                    {
+                        _stageSnapAnimTimer.Stop();
+                        SyncStagePairBounds(_stageSnapTo.X, _stageSnapTo.Y, _stageHdr.Width, _stageDockedTab.View.Height);
+                        _stageFreeActive = false;
+                        _cfg.HomeVideoCorner = _stageSnapCorner;
+                        _cfg.Save();
+                        if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+                        {
+                            try { _homeView.CoreWebView2.ExecuteScriptAsync("if(window.tlSetCornerQuiet)window.tlSetCornerQuiet('" + _stageSnapCorner + "');"); } catch { }
+                        }
+                        return;
+                    }
+                    double e = 1.0 - Math.Pow(1.0 - p, 3.0);
+                    int ix = (int)Math.Round(_stageSnapFrom.X + (_stageSnapTo.X - _stageSnapFrom.X) * e);
+                    int iy = (int)Math.Round(_stageSnapFrom.Y + (_stageSnapTo.Y - _stageSnapFrom.Y) * e);
+                    MoveStagePairAtomic(ix, iy);
+                };
+            }
+            _stageSnapSw.Reset();
+            _stageSnapSw.Start();
+            _stageSnapAnimTimer.Start();
+        }
+
+        private void NotifyHtmlDragState(bool on)
+        {
+            if (!_homeReady || _homeView == null || _homeView.IsDisposed) return;
+            try
+            {
+                _homeView.CoreWebView2.ExecuteScriptAsync("if(window.tlNativeDragState)window.tlNativeDragState(" + (on ? "true" : "false") + ");");
+            }
+            catch { }
+        }
+
+        private void NotifyHtmlDragHighlight(int cx, int cy)
+        {
+            if (!_homeReady || _homeView == null || _homeView.IsDisposed || _stageHdr == null || _stageDockedTab == null) return;
+            string cor;
+            FindNearestCornerLocation(_stageHdr.Left, _stageHdr.Top, _stageHdr.Width, _stageHdr.Height + _stageDockedTab.View.Height, out cor);
+            if (cor == _stageLastHotCorner) return;
+            _stageLastHotCorner = cor;
+            try
+            {
+                _homeView.CoreWebView2.ExecuteScriptAsync("if(window.tlNativeHotCorner)window.tlNativeHotCorner('" + cor + "');");
+            }
+            catch { }
+        }
+
+        private void UpdateDockedStageBounds()
+        {
+            if (_stageFreeActive || _stageDockedTab == null || _stageDockedTab.View == null || _stageDockedTab.View.IsDisposed)
+                return;
+            if (!_showingHome || _homeView == null || _homeView.IsDisposed || !_homeView.Visible)
+                return;
+            Rectangle rect = ComputeStagePixelRect();
+            if (rect.IsEmpty) return;
+            EnsureStageHeaderCreated();
+            if (rect != _stageLastBounds)
+            {
+                _stageLastBounds = rect;
+                _stageHdr.Bounds = new Rectangle(rect.X, Math.Max(0, rect.Y - _stageHdrH), rect.Width, _stageHdrH);
+                _stageDockedTab.View.Bounds = rect;
+                ApplyRoundedStageRegion(_stageDockedTab.View, 14);
+            }
+        }
+
+        private async void TryBoostTabVideoQualityAsync(BrowserTab tab, bool fullscreen)
+        {
+            if (tab == null || !tab.Ready || tab.View == null || tab.View.IsDisposed) return;
+            try
+            {
+                string fsFlag = fullscreen ? "true" : "false";
+                string js = "(function(){try{"
+                    + "var mp=document.getElementById('movie_player');"
+                    + "if(!mp||!mp.getAvailableQualityLevels||!mp.setPlaybackQualityRange)return;"
+                    + "var lv=mp.getAvailableQualityLevels()||[];"
+                    + "if(!lv.length)return;"
+                    + "var vid='';try{var vd=mp.getVideoData&&mp.getVideoData();vid=(vd&&vd.video_id)||'';}catch(_){}"
+                    + "var fs=" + fsFlag + ";"
+                    + "var key=vid+(fs?':fs':':n');"
+                    + "if(!fs&&vid&&window.__tlBoostedVid===key)return;"
+                    + "var sh=Math.max((window.screen&&window.screen.height)||1080,window.innerHeight||720);"
+                    + "var order=fs?(sh>=2000?['hd2160','hd1440','hd1080','hd720']:sh>=1300?['hd1440','hd1080','hd720']:['hd1080','hd720']):['hd1080','hd720'];"
+                    + "var best='';for(var i=0;i<order.length;i++){if(lv.indexOf(order[i])>=0){best=order[i];break;}}"
+                    + "if(!best){for(var j=0;j<lv.length;j++){if(lv[j]&&lv[j]!=='auto'){best=lv[j];break;}}}"
+                    + "if(!best)return;"
+                    + "var cur=(mp.getPlaybackQuality&&mp.getPlaybackQuality())||'';"
+                    + "var low=(cur==='tiny'||cur==='small'||cur==='medium'||cur==='large'||cur==='auto'||!cur);"
+                    + "if(low||fs){"
+                    + "var minQ=(best==='hd2160'||best==='hd1440'||best==='hd1080')?'hd720':best;"
+                    + "if(lv.indexOf(minQ)<0)minQ=best;"
+                    + "mp.setPlaybackQualityRange(minQ,best);"
+                    + "if(vid)window.__tlBoostedVid=key;"
+                    + "}"
+                    + "}catch(_){}})()";
+                await tab.View.CoreWebView2.ExecuteScriptAsync(js);
+            }
+            catch { }
+        }
+
+        private async void SetTabStageModeAsync(BrowserTab tab, bool enable)
+        {
+            if (tab == null || !tab.Ready || tab.View == null || tab.View.IsDisposed) return;
+            try
+            {
+                string js = enable
+                    ? "(function(){try{"
+                      + "var v=window.__tlActiveVid;if(!v||v.tagName!=='VIDEO'||!v.videoWidth){var vs=document.querySelectorAll('video');v=null;for(var i=0;i<vs.length;i++){if(vs[i].videoWidth>0&&(!vs[i].paused||!v))v=vs[i];}window.__tlActiveVid=v;}"
+                      + "if(!v)return;"
+                      + "if(document.documentElement.dataset.tlSm==='1'&&window.__tlStageVid===v)return;"
+                      + "var old=document.querySelectorAll('[data-tl-st]');for(var k=0;k<old.length;k++)old[k].removeAttribute('data-tl-st');"
+                      + "var st=document.getElementById('__tlStageCss');"
+                      + "if(!st){st=document.createElement('style');st.id='__tlStageCss';st.textContent="
+                      + "'html[data-tl-sm=\"1\"],html[data-tl-sm=\"1\"] body{overflow:hidden!important;background:#000!important;margin:0!important;padding:0!important;width:100vw!important;height:100vh!important}'"
+                      + "+'html[data-tl-sm=\"1\"] body *{visibility:hidden!important}'"
+                      + "+'html[data-tl-sm=\"1\"] [data-tl-st=\"anc\"]{transform:none!important;filter:none!important;clip-path:none!important;perspective:none!important;contain:none!important;overflow:visible!important;z-index:auto!important;will-change:auto!important;opacity:1!important}'"
+                      + "+'html[data-tl-sm=\"1\"] [data-tl-st=\"vid\"]{visibility:visible!important;position:fixed!important;left:0!important;top:0!important;right:0!important;bottom:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;min-width:0!important;min-height:0!important;margin:0!important;padding:0!important;transform:none!important;object-fit:contain!important;background:#000!important;z-index:2147483647!important;pointer-events:auto!important;opacity:1!important;cursor:pointer!important}';"
+                      + "document.head.appendChild(st);}"
+                      + "var p=v.parentElement;while(p&&p!==document.documentElement){p.setAttribute('data-tl-st','anc');p=p.parentElement;}"
+                      + "v.setAttribute('data-tl-st','vid');"
+                      + "window.__tlStageVid=v;"
+                      + "document.documentElement.dataset.tlSm='1';"
+                      + "if(!window.__tlStageClick){window.__tlStageClick=true;document.addEventListener('click',function(e){if(document.documentElement.dataset.tlSm!=='1')return;var sv=window.__tlStageVid;if(!sv)return;e.preventDefault();e.stopPropagation();if(sv.paused)sv.play().catch(function(){});else sv.pause();},true);}"
+                      + "}catch(_){}})()"
+                    : "(function(){try{"
+                      + "delete document.documentElement.dataset.tlSm;"
+                      + "var old=document.querySelectorAll('[data-tl-st]');for(var k=0;k<old.length;k++)old[k].removeAttribute('data-tl-st');"
+                      + "var st=document.getElementById('__tlStageCss');if(st&&st.parentNode)st.parentNode.removeChild(st);"
+                      + "window.__tlStageVid=null;"
+                      + "window.dispatchEvent(new Event('resize'));"
+                      + "}catch(_){}})()";
+                await tab.View.CoreWebView2.ExecuteScriptAsync(js);
+            }
+            catch { }
+        }
+
+        private void UndockMediaStage(bool restoreCss)
+        {
+            if (_stageSnapAnimTimer != null && _stageSnapAnimTimer.Enabled)
+                _stageSnapAnimTimer.Stop();
+            _stageHdrDragging = false;
+            _stageFreeActive = false;
+            if (_stageHdr != null && !_stageHdr.IsDisposed)
+                _stageHdr.Visible = false;
+            BrowserTab docked = _stageDockedTab;
+            _stageDockedTab = null;
+            _stageLastBounds = Rectangle.Empty;
+            if (docked == null || docked.View == null || docked.View.IsDisposed)
+                return;
+            try
+            {
+                Region old = docked.View.Region;
+                docked.View.Region = null;
+                if (old != null) old.Dispose();
+                docked.View.Dock = DockStyle.Fill;
+                if (_showingHome)
+                    docked.View.Visible = false;
+            }
+            catch { }
+            if (restoreCss)
+            {
+                SetTabStageModeAsync(docked, false);
+                TryBoostTabVideoQualityAsync(docked, false);
+            }
+        }
+
+        private void SyncMediaStage()
+        {
+            SyncMediaStage(false);
+        }
+
+        private void SyncMediaStage(bool ensureScript)
+        {
+            if (_stageFreeActive) return;
+
+            bool shouldDock = !_closing && !IsDisposed && _showingHome
+                && _homeReady && _homeView != null && !_homeView.IsDisposed && _homeView.Visible
+                && _mediaTab != null && _tabs.Contains(_mediaTab) && _mediaTab.Ready && !_mediaTab.View.IsDisposed
+                && _mediaIsVideo && !_mediaDismissed && !_plStageCollapsed
+                && _stageVisibleFromHome && !_stageOverlayBlocked && _stageHasNormRect;
+
+            if (!shouldDock)
+            {
+                UndockMediaStage(true);
+                return;
+            }
+
+            Rectangle rect = ComputeStagePixelRect();
+            if (rect.IsEmpty)
+            {
+                UndockMediaStage(true);
+                return;
+            }
+
+            if (_stageDockedTab != null && _stageDockedTab != _mediaTab)
+                UndockMediaStage(true);
+
+            EnsureStageHeaderCreated();
+            WebView2 v = _mediaTab.View;
+            bool newlyDocked = (_stageDockedTab != _mediaTab);
+            _stageDockedTab = _mediaTab;
+            if (newlyDocked || v.Dock != DockStyle.None)
+                v.Dock = DockStyle.None;
+            if (newlyDocked || rect.Size != _stageLastBounds.Size || rect.Location != _stageLastBounds.Location)
+            {
+                bool sizeChanged = newlyDocked || rect.Size != _stageLastBounds.Size;
+                _stageLastBounds = rect;
+                int hy = Math.Max(0, rect.Y - _stageHdrH);
+                if (sizeChanged)
+                {
+                    _stageHdr.Bounds = new Rectangle(rect.X, hy, rect.Width, _stageHdrH);
+                    v.Bounds = rect;
+                    ApplyRoundedStageRegion(v, 14);
+                }
+                else
+                {
+                    MoveStagePairAtomic(rect.X, hy);
+                }
+            }
+            if (!_stageHdr.Visible) _stageHdr.Visible = true;
+            if (!v.Visible) v.Visible = true;
+            if (newlyDocked)
+            {
+                _stageHdr.BringToFront();
+                v.BringToFront();
+            }
+            if (newlyDocked || ensureScript)
+            {
+                SetTabStageModeAsync(_mediaTab, true);
+                TryBoostTabVideoQualityAsync(_mediaTab, false);
+            }
+        }
+
         private async void HandleMediaCommandAsync(string cmd, double val)
         {
+            if (cmd == "stage_state")
+            {
+                _plStageCollapsed = (val >= 0.5);
+                SyncMediaStage();
+                return;
+            }
+            if (cmd == "pip")
+            {
+                try
+                {
+                    if (_mediaTab != null && _mediaTab.Ready && !_mediaTab.View.IsDisposed)
+                        await _mediaTab.View.CoreWebView2.ExecuteScriptAsync("(function(){var v=window.__tlActiveVid||document.querySelector('video');if(!v)return;if(document.pictureInPictureElement)document.exitPictureInPicture().catch(function(){});else if(v.requestPictureInPicture)v.requestPictureInPicture().catch(function(){});})();");
+                }
+                catch { }
+                return;
+            }
             if (cmd == "dismiss")
             {
                 _mediaDismissed = true;
+                UndockMediaStage(true);
                 PushMediaInactive();
                 return;
             }
@@ -1840,6 +2547,8 @@ namespace TerraLume
 
         private void ShowHome()
         {
+            if (_isVideoFullscreen)
+                SetVideoFullscreen(false);
             _userEditingAddress = false;
             DismissSuggestions();
             _showingHome = true;
@@ -1864,6 +2573,11 @@ namespace TerraLume
             _suppressSuggest = false;
             _backBtn.Enabled = false;
             _fwdBtn.Enabled = false;
+            SyncMediaStage();
+            if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+            {
+                try { _homeView.CoreWebView2.ExecuteScriptAsync("if(window.tlReportStage)window.tlReportStage(true);"); } catch { }
+            }
         }
 
         private bool UseCompactTopBar()
@@ -1956,6 +2670,48 @@ namespace TerraLume
                 if (act == "media_ready")
                 {
                     PollActiveMediaTabAsync();
+                    return;
+                }
+                if (act == "set_video_corner")
+                {
+                    object oCor;
+                    string vc = msg.TryGetValue("corner", out oCor) ? (Convert.ToString(oCor) ?? "").ToLowerInvariant() : "";
+                    if (vc == "center" || vc == "tl" || vc == "tr" || vc == "bl" || vc == "br")
+                    {
+                        _cfg.HomeVideoCorner = vc;
+                        _cfg.Save();
+                    }
+                    return;
+                }
+                if (act == "stage_rect")
+                {
+                    object oVis, oOv, oX, oY, oW, oH, oIw, oIh;
+                    bool vis = false, ov = false;
+                    if (msg.TryGetValue("vis", out oVis) && oVis is bool) vis = (bool)oVis;
+                    if (msg.TryGetValue("ov", out oOv) && oOv is bool) ov = (bool)oOv;
+                    double rx = 0, ry = 0, rw = 0, rh = 0, iw = 1, ih = 1;
+                    System.Globalization.CultureInfo inv = System.Globalization.CultureInfo.InvariantCulture;
+                    if (msg.TryGetValue("x", out oX) && oX != null) try { rx = Convert.ToDouble(oX, inv); } catch { }
+                    if (msg.TryGetValue("y", out oY) && oY != null) try { ry = Convert.ToDouble(oY, inv); } catch { }
+                    if (msg.TryGetValue("w", out oW) && oW != null) try { rw = Convert.ToDouble(oW, inv); } catch { }
+                    if (msg.TryGetValue("h", out oH) && oH != null) try { rh = Convert.ToDouble(oH, inv); } catch { }
+                    if (msg.TryGetValue("iw", out oIw) && oIw != null) try { iw = Convert.ToDouble(oIw, inv); } catch { }
+                    if (msg.TryGetValue("ih", out oIh) && oIh != null) try { ih = Convert.ToDouble(oIh, inv); } catch { }
+                    _stageVisibleFromHome = vis;
+                    _stageOverlayBlocked = ov;
+                    if (iw > 10 && ih > 10 && rw > 20 && rh > 12)
+                    {
+                        _stageNormX = rx / iw;
+                        _stageNormY = ry / ih;
+                        _stageNormW = rw / iw;
+                        _stageNormH = rh / ih;
+                        _stageHasNormRect = true;
+                    }
+                    else if (!vis)
+                    {
+                        _stageHasNormRect = false;
+                    }
+                    SyncMediaStage();
                     return;
                 }
                 if (act == "media_cmd")
@@ -2545,8 +3301,10 @@ namespace TerraLume
                     BeginInvoke((Action)(delegate
                     {
                         if (_closing || tab.View.IsDisposed) return;
-                        if (tab == CurrentTab())
-                            SetFullscreen(core.ContainsFullScreenElement);
+                        if (tab == CurrentTab() && !_showingHome)
+                            SetVideoFullscreen(core.ContainsFullScreenElement);
+                        else if (!core.ContainsFullScreenElement && _isVideoFullscreen)
+                            SetVideoFullscreen(false);
                     }));
                 };
 
@@ -3169,9 +3927,12 @@ namespace TerraLume
         {
             if (index < 0 || index >= _tabs.Count)
                 return;
+            if (_isVideoFullscreen && _tabs[index] != CurrentTab())
+                SetVideoFullscreen(false);
             _userEditingAddress = false;
             DismissSuggestions();
             _showingHome = false;
+            UndockMediaStage(true);
             _tabStrip.SetHomeActive(false);
             if (_homeView != null && !_homeView.IsDisposed)
                 _homeView.Visible = false;
@@ -3194,6 +3955,10 @@ namespace TerraLume
             if (index < 0 || index >= _tabs.Count)
                 return;
             BrowserTab tab = _tabs[index];
+            if (_isVideoFullscreen && tab == CurrentTab())
+                SetVideoFullscreen(false);
+            if (_stageDockedTab == tab)
+                UndockMediaStage(false);
             if (_mediaTab == tab)
             {
                 _mediaTab = null;
@@ -3725,8 +4490,8 @@ namespace TerraLume
             _tabStrip.SetShowNewTabButton(_cfg.AllowNewTabs);
             _tabStrip.SetAccent(accent);
             _pinnedBar.ApplyTheme(dark, accent);
-            _pinnedBar.Visible = !_showingWelcome && !_isFullscreen && _cfg.ShowPinnedBar;
-            _aiRail.Visible = !_showingWelcome && !_isFullscreen && _cfg.ShowAiRail;
+            _pinnedBar.Visible = !_showingWelcome && !_isVideoFullscreen && _cfg.ShowPinnedBar;
+            _aiRail.Visible = !_showingWelcome && !_isVideoFullscreen && _cfg.ShowAiRail;
             if (!_cfg.ShowAiRail) CloseAiPanel();
             _suggestPopup.ApplyTheme(dark, accent);
 
@@ -4792,6 +5557,16 @@ namespace TerraLume
             }
             if (keyData == Keys.Escape)
             {
+                if (_isVideoFullscreen)
+                {
+                    BrowserTab ct = CurrentTab();
+                    SetVideoFullscreen(false);
+                    if (ct != null && ct.Ready && !ct.View.IsDisposed)
+                    {
+                        try { ct.View.CoreWebView2.ExecuteScriptAsync("if(document.fullscreenElement)document.exitFullscreen().catch(function(){});"); } catch { }
+                    }
+                    return true;
+                }
                 if (_suggestPopup.IsPopupVisible)
                 {
                     DismissSuggestions();

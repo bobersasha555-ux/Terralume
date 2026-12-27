@@ -249,8 +249,11 @@ namespace TerraLume
                     uStream = upstream.GetStream();
                     if (isConnect)
                     {
-                        byte[] ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
-                        cStream.Write(ok, 0, ok.Length);
+                        if (cStream != null)
+                        {
+                            byte[] ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+                            cStream.Write(ok, 0, ok.Length);
+                        }
                     }
                     else
                     {
@@ -541,7 +544,7 @@ namespace TerraLume
 
             public void Pump(Stream src, Stream dst, TcpClient dstCli)
             {
-                byte[] buf = new byte[65536];
+                byte[] buf = new byte[131072];
                 ReadNext(src, dst, dstCli, buf);
             }
 
@@ -607,6 +610,16 @@ namespace TerraLume
 
         private static void StartAsyncRelay(TcpClient client, TcpClient upstream, Stream a, Stream b)
         {
+            try
+            {
+                client.NoDelay = true;
+                upstream.NoDelay = true;
+                client.ReceiveBufferSize = 262144;
+                client.SendBufferSize = 262144;
+                upstream.ReceiveBufferSize = 262144;
+                upstream.SendBufferSize = 262144;
+            }
+            catch { }
             RelaySession session = new RelaySession(client, upstream);
             session.Pump(a, b, upstream);
             session.Pump(b, a, client);
@@ -643,7 +656,7 @@ namespace TerraLume
             return true;
         }
 
-        private static TcpClient OpenUpstreamViaProxy(ProxyServer ps, string destHost, int destPort, bool isConnect, string headerText, string target, int bytesRead, byte[] headerBytes, int bodyStart, Stream cStream, int timeoutMs, out Stream uStream)
+        internal static TcpClient OpenUpstreamViaProxy(ProxyServer ps, string destHost, int destPort, bool isConnect, string headerText, string target, int bytesRead, byte[] headerBytes, int bodyStart, Stream cStream, int timeoutMs, out Stream uStream)
         {
             TcpClient upstream = null;
             uStream = null;
@@ -689,8 +702,11 @@ namespace TerraLume
                         string respLine = Encoding.ASCII.GetString(respBuf, 0, Math.Min(respEnd, 64));
                         if (respLine.IndexOf(" 200", StringComparison.Ordinal) < 0)
                             throw new IOException("HTTP proxy rejected CONNECT");
-                        byte[] ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
-                        cStream.Write(ok, 0, ok.Length);
+                        if (cStream != null)
+                        {
+                            byte[] ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+                            cStream.Write(ok, 0, ok.Length);
+                        }
                     }
                     else
                     {
@@ -718,8 +734,11 @@ namespace TerraLume
                 uStream = upstream.GetStream();
                 if (isConnect)
                 {
-                    byte[] ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
-                    cStream.Write(ok, 0, ok.Length);
+                    if (cStream != null)
+                    {
+                        byte[] ok = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+                        cStream.Write(ok, 0, ok.Length);
+                    }
                 }
                 else
                 {
@@ -1872,8 +1891,118 @@ namespace TerraLume
     {
         private const string BaseRaw = "https://raw.githubusercontent.com/proxygenerator1/ProxyGenerator/main/";
         private static readonly object CacheLock = new object();
+        private static readonly string CacheFile = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "TerraLume", "proxy_cache.json");
         private static List<ProxyServer> _cachedCandidates = new List<ProxyServer>();
+        private static List<ProxyServer> _lastWorking = new List<ProxyServer>();
         private static DateTime _cacheExpires = DateTime.MinValue;
+        private static bool _diskLoaded;
+        private static int _warmupStarted;
+
+        public static void WarmUpInBackground()
+        {
+            if (Interlocked.Exchange(ref _warmupStarted, 1) != 0) return;
+            Task.Factory.StartNew(delegate
+            {
+                try { EnsureDiskLoaded(); FetchCandidates(false); } catch { }
+            });
+        }
+
+        private static void EnsureDiskLoaded()
+        {
+            lock (CacheLock)
+            {
+                if (_diskLoaded) return;
+                _diskLoaded = true;
+                try
+                {
+                    if (!File.Exists(CacheFile)) return;
+                    string json = File.ReadAllText(CacheFile, Encoding.UTF8);
+                    JavaScriptSerializer js = new JavaScriptSerializer();
+                    Dictionary<string, object> root = js.DeserializeObject(json) as Dictionary<string, object>;
+                    if (root == null) return;
+                    object oExp;
+                    if (root.TryGetValue("exp", out oExp) && oExp != null)
+                    {
+                        long ticks;
+                        if (long.TryParse(Convert.ToString(oExp), out ticks))
+                            _cacheExpires = new DateTime(ticks, DateTimeKind.Utc);
+                    }
+                    object oWork;
+                    if (root.TryGetValue("working", out oWork) && oWork is object[])
+                    {
+                        object[] arr = (object[])oWork;
+                        for (int i = 0; i < arr.Length; i++)
+                        {
+                            ProxyServer ps = ProxyStore.ParseLine(Convert.ToString(arr[i]), "https");
+                            if (ps != null) { ps.Name = "PG " + ps.Protocol.ToUpperInvariant(); _lastWorking.Add(ps); }
+                        }
+                    }
+                    object oCands;
+                    if (DateTime.UtcNow < _cacheExpires && root.TryGetValue("cands", out oCands) && oCands is object[])
+                    {
+                        object[] arr = (object[])oCands;
+                        for (int i = 0; i < arr.Length; i++)
+                        {
+                            ProxyServer ps = ProxyStore.ParseLine(Convert.ToString(arr[i]), "https");
+                            if (ps != null) { ps.Name = "PG " + ps.Protocol.ToUpperInvariant(); _cachedCandidates.Add(ps); }
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void SaveDiskCache()
+        {
+            try
+            {
+                List<string> workArr = new List<string>();
+                List<string> candArr = new List<string>();
+                long expTicks;
+                lock (CacheLock)
+                {
+                    expTicks = _cacheExpires.Ticks;
+                    int wn = Math.Min(8, _lastWorking.Count);
+                    for (int i = 0; i < wn; i++)
+                        workArr.Add(_lastWorking[i].Protocol + "://" + _lastWorking[i].Host + ":" + _lastWorking[i].Port);
+                    int cn = Math.Min(160, _cachedCandidates.Count);
+                    for (int i = 0; i < cn; i++)
+                        candArr.Add(_cachedCandidates[i].Protocol + "://" + _cachedCandidates[i].Host + ":" + _cachedCandidates[i].Port);
+                }
+                string dir = Path.GetDirectoryName(CacheFile);
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                Dictionary<string, object> root = new Dictionary<string, object>();
+                root["exp"] = expTicks.ToString();
+                root["working"] = workArr.ToArray();
+                root["cands"] = candArr.ToArray();
+                File.WriteAllText(CacheFile, new JavaScriptSerializer().Serialize(root), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private static void RememberWorking(List<ProxyServer> fresh)
+        {
+            if (fresh == null || fresh.Count == 0) return;
+            lock (CacheLock)
+            {
+                List<ProxyServer> merged = new List<ProxyServer>();
+                HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < fresh.Count; i++)
+                {
+                    string key = fresh[i].Protocol + "://" + fresh[i].Host + ":" + fresh[i].Port;
+                    if (seen.Add(key)) merged.Add(fresh[i]);
+                }
+                for (int i = 0; i < _lastWorking.Count && merged.Count < 8; i++)
+                {
+                    string key = _lastWorking[i].Protocol + "://" + _lastWorking[i].Host + ":" + _lastWorking[i].Port;
+                    if (seen.Add(key)) merged.Add(_lastWorking[i]);
+                }
+                _lastWorking = merged;
+            }
+            Task.Factory.StartNew(delegate { SaveDiskCache(); });
+        }
 
         public static string[] GetSmartBypassDomains()
         {
@@ -1918,6 +2047,7 @@ namespace TerraLume
 
         private static List<ProxyServer> FetchCandidates(bool forceRefresh)
         {
+            EnsureDiskLoaded();
             lock (CacheLock)
             {
                 if (!forceRefresh && _cachedCandidates.Count > 0 && DateTime.UtcNow < _cacheExpires)
@@ -1933,10 +2063,10 @@ namespace TerraLume
             {
                 int idx = i;
                 string pr = protos[i];
-                dlTasks.Add(Task.Factory.StartNew(delegate { msTxt[idx] = DownloadText(BaseRaw + "MostStable/" + pr + ".txt", 5000); }));
-                dlTasks.Add(Task.Factory.StartNew(delegate { ytTxt[idx] = DownloadText(BaseRaw + "ForSites/youtube.com/" + pr + ".txt", 5000); }));
+                dlTasks.Add(Task.Factory.StartNew(delegate { msTxt[idx] = DownloadText(BaseRaw + "MostStable/" + pr + ".txt", 3000); }));
+                dlTasks.Add(Task.Factory.StartNew(delegate { ytTxt[idx] = DownloadText(BaseRaw + "ForSites/youtube.com/" + pr + ".txt", 3000); }));
             }
-            Task.WaitAll(dlTasks.ToArray(), 6500);
+            Task.WaitAll(dlTasks.ToArray(), 3500);
 
             List<ProxyServer> result = new List<ProxyServer>();
             Random rng = new Random();
@@ -1963,7 +2093,7 @@ namespace TerraLume
                     string tmp = picked[j]; picked[j] = picked[k]; picked[k] = tmp;
                 }
 
-                int cap = (pr == "https") ? 72 : 30;
+                int cap = (pr == "https") ? 84 : 36;
                 int take = Math.Min(cap, picked.Count);
                 for (int j = 0; j < take; j++)
                 {
@@ -1981,34 +2111,41 @@ namespace TerraLume
                 lock (CacheLock)
                 {
                     _cachedCandidates = new List<ProxyServer>(result);
-                    _cacheExpires = DateTime.UtcNow.AddMinutes(10);
+                    _cacheExpires = DateTime.UtcNow.AddMinutes(20);
                 }
+                Task.Factory.StartNew(delegate { SaveDiskCache(); });
             }
             return result;
         }
 
-        private static bool TestProxyOnYouTube(ProxyServer cand, out int latencyMs)
+        private static bool TestProxyOnYouTube(ProxyServer cand, int timeoutMs, out int latencyMs)
         {
             latencyMs = -1;
-            LocalProxyBridge probe = new LocalProxyBridge();
-            probe.Start();
+            TcpClient upstream = null;
+            SslStream ytSsl = null;
             try
             {
-                probe.SetRoute(true, cand, false, null);
                 Stopwatch sw = Stopwatch.StartNew();
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://www.youtube.com/favicon.ico");
-                req.Method = "HEAD";
-                req.Proxy = new WebProxy("127.0.0.1", probe.Port);
-                req.Timeout = 2800;
-                req.ReadWriteTimeout = 2800;
-                req.AllowAutoRedirect = false;
-                req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                Stream uStream;
+                upstream = LocalProxyBridge.OpenUpstreamViaProxy(
+                    cand, "www.youtube.com", 443, true, "", "www.youtube.com:443", 0, null, 0, null, timeoutMs, out uStream);
+                int rem = Math.Max(500, timeoutMs - (int)sw.ElapsedMilliseconds);
+                ytSsl = new SslStream(uStream, false);
+                ytSsl.ReadTimeout = rem;
+                ytSsl.WriteTimeout = rem;
+                ytSsl.AuthenticateAsClient("www.youtube.com", null, SslProtocols.Tls12, false);
+                byte[] req = Encoding.ASCII.GetBytes(
+                    "HEAD /favicon.ico HTTP/1.1\r\nHost: www.youtube.com\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n");
+                ytSsl.Write(req, 0, req.Length);
+                ytSsl.Flush();
+                byte[] buf = new byte[128];
+                int n = ytSsl.Read(buf, 0, buf.Length);
+                if (n > 12)
                 {
-                    sw.Stop();
-                    int code = (int)resp.StatusCode;
-                    if (code >= 200 && code < 400)
+                    string status = Encoding.ASCII.GetString(buf, 0, Math.Min(n, 32));
+                    if (status.StartsWith("HTTP/1.") && (status.Contains(" 200") || status.Contains(" 204") || status.Contains(" 301") || status.Contains(" 302")))
                     {
+                        sw.Stop();
                         latencyMs = (int)sw.ElapsedMilliseconds;
                         return true;
                     }
@@ -2017,14 +2154,98 @@ namespace TerraLume
             catch { }
             finally
             {
-                probe.Stop();
+                try { if (ytSsl != null) ytSsl.Dispose(); } catch { }
+                try { if (upstream != null) upstream.Close(); } catch { }
             }
             return false;
+        }
+
+        private static List<ProxyServer> ProbeWorkingFast(List<ProxyServer> candidates, int maxWorkers, int timeoutMs, int wantCount, int graceAfterFirstMs, int maxTotalMs)
+        {
+            List<ProxyServer> working = new List<ProxyServer>();
+            if (candidates == null || candidates.Count == 0) return working;
+
+            object wlk = new object();
+            int nextTest = 0;
+            int doneWorkers = 0;
+            int totalWorkers = Math.Min(maxWorkers, candidates.Count);
+            ManualResetEventSlim firstHit = new ManualResetEventSlim(false);
+            ManualResetEventSlim enoughHit = new ManualResetEventSlim(false);
+
+            for (int w = 0; w < totalWorkers; w++)
+            {
+                Task.Factory.StartNew(delegate
+                {
+                    try
+                    {
+                        while (true)
+                        {
+                            if (enoughHit.IsSet) break;
+                            int i = Interlocked.Increment(ref nextTest) - 1;
+                            if (i >= candidates.Count) break;
+                            ProxyServer cand = candidates[i];
+                            int lat;
+                            if (TestProxyOnYouTube(cand, timeoutMs, out lat))
+                            {
+                                cand.PingMs = lat;
+                                cand.Alive = true;
+                                int cnt;
+                                lock (wlk)
+                                {
+                                    working.Add(cand);
+                                    cnt = working.Count;
+                                }
+                                if (cnt == 1) firstHit.Set();
+                                if (cnt >= wantCount) { enoughHit.Set(); break; }
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (Interlocked.Increment(ref doneWorkers) >= totalWorkers)
+                        {
+                            firstHit.Set();
+                            enoughHit.Set();
+                        }
+                    }
+                });
+            }
+
+            if (firstHit.Wait(maxTotalMs))
+            {
+                bool haveOne;
+                lock (wlk) { haveOne = working.Count > 0; }
+                if (haveOne && !enoughHit.IsSet && graceAfterFirstMs > 0)
+                    enoughHit.Wait(graceAfterFirstMs);
+            }
+            enoughHit.Set();
+
+            lock (wlk)
+            {
+                List<ProxyServer> snap = new List<ProxyServer>(working);
+                snap.Sort(delegate (ProxyServer a, ProxyServer b) { return a.PingMs.CompareTo(b.PingMs); });
+                return snap;
+            }
         }
 
         public static List<ProxyServer> FindWorkingFastest(out string error)
         {
             error = "";
+            EnsureDiskLoaded();
+
+            // 0) Горячий старт: сначала мгновенно проверяем последние рабочие прокси (если есть)
+            List<ProxyServer> hot;
+            lock (CacheLock) { hot = new List<ProxyServer>(_lastWorking); }
+            if (hot.Count > 0)
+            {
+                List<ProxyServer> fastHot = ProbeWorkingFast(hot, Math.Min(8, hot.Count), 1600, 3, 250, 1750);
+                if (fastHot.Count > 0)
+                {
+                    RememberWorking(fastHot);
+                    return fastHot;
+                }
+            }
+
             List<ProxyServer> cands = FetchCandidates(false);
             if (cands.Count == 0)
             {
@@ -2032,87 +2253,77 @@ namespace TerraLume
                 return new List<ProxyServer>();
             }
 
-            // 1) Быстрый параллельный TCP-пинг (20 потоков, 1.4 с)
+            // 1) Сверхбыстрый параллельный TCP-пинг (64 потока, 650 мс, ранний выход при 28 живых или через 1.8 с)
             List<ProxyServer> alive = new List<ProxyServer>();
             object lk = new object();
             int nextIdx = 0;
-            int workers = Math.Min(24, cands.Count);
-            List<Task> pingTasks = new List<Task>(workers);
+            int donePing = 0;
+            int workers = Math.Min(64, cands.Count);
+            ManualResetEventSlim pingDone = new ManualResetEventSlim(false);
             for (int w = 0; w < workers; w++)
             {
-                pingTasks.Add(Task.Factory.StartNew(delegate
+                Task.Factory.StartNew(delegate
                 {
-                    while (true)
+                    try
                     {
-                        int i = Interlocked.Increment(ref nextIdx) - 1;
-                        if (i >= cands.Count) break;
-                        ProxyServer s = cands[i];
-                        Stopwatch sw = Stopwatch.StartNew();
-                        try
+                        while (true)
                         {
-                            using (TcpClient tcp = new TcpClient())
+                            if (pingDone.IsSet) break;
+                            int i = Interlocked.Increment(ref nextIdx) - 1;
+                            if (i >= cands.Count) break;
+                            ProxyServer s = cands[i];
+                            Stopwatch sw = Stopwatch.StartNew();
+                            try
                             {
-                                IAsyncResult ar = tcp.BeginConnect(s.Host, s.Port, null, null);
-                                if (ar.AsyncWaitHandle.WaitOne(1100) && tcp.Connected)
+                                using (TcpClient tcp = new TcpClient())
                                 {
-                                    tcp.EndConnect(ar);
-                                    sw.Stop();
-                                    s.Alive = true;
-                                    s.PingMs = (int)sw.ElapsedMilliseconds;
-                                    lock (lk) { alive.Add(s); }
+                                    IAsyncResult ar = tcp.BeginConnect(s.Host, s.Port, null, null);
+                                    if (ar.AsyncWaitHandle.WaitOne(650) && tcp.Connected)
+                                    {
+                                        tcp.EndConnect(ar);
+                                        sw.Stop();
+                                        s.Alive = true;
+                                        s.PingMs = (int)sw.ElapsedMilliseconds;
+                                        int ac;
+                                        lock (lk) { alive.Add(s); ac = alive.Count; }
+                                        if (ac >= 28) { pingDone.Set(); break; }
+                                    }
                                 }
                             }
+                            catch { }
                         }
-                        catch { }
                     }
-                }));
+                    finally
+                    {
+                        if (Interlocked.Increment(ref donePing) >= workers)
+                            pingDone.Set();
+                    }
+                });
             }
-            Task.WaitAll(pingTasks.ToArray(), 9000);
+            pingDone.Wait(1800);
+            pingDone.Set();
 
-            if (alive.Count == 0)
+            List<ProxyServer> aliveSnap;
+            lock (lk) { aliveSnap = new List<ProxyServer>(alive); }
+            if (aliveSnap.Count == 0)
             {
                 error = "Ни один сервер ProxyGenerator не ответил.";
                 return new List<ProxyServer>();
             }
 
-            alive.Sort(delegate (ProxyServer a, ProxyServer b) { return a.PingMs.CompareTo(b.PingMs); });
+            aliveSnap.Sort(delegate (ProxyServer a, ProxyServer b) { return a.PingMs.CompareTo(b.PingMs); });
+            int testLimit = Math.Min(24, aliveSnap.Count);
+            List<ProxyServer> top = aliveSnap.GetRange(0, testLimit);
 
-            // 2) Проверяем до 18 самых быстрых через изолированный мост на реальном YouTube (TLS строго проверяется!)
-            int testLimit = Math.Min(18, alive.Count);
-            List<ProxyServer> working = new List<ProxyServer>();
-            object wlk = new object();
-            int nextTest = 0;
-            int probeWorkers = Math.Min(8, testLimit);
-            List<Task> probeTasks = new List<Task>(probeWorkers);
-            for (int w = 0; w < probeWorkers; w++)
-            {
-                probeTasks.Add(Task.Factory.StartNew(delegate
-                {
-                    while (true)
-                    {
-                        int i = Interlocked.Increment(ref nextTest) - 1;
-                        if (i >= testLimit) break;
-                        lock (wlk) { if (working.Count >= 3) break; }
-                        ProxyServer cand = alive[i];
-                        int lat;
-                        if (TestProxyOnYouTube(cand, out lat))
-                        {
-                            cand.PingMs = lat;
-                            cand.Alive = true;
-                            lock (wlk) { working.Add(cand); }
-                        }
-                    }
-                }));
-            }
-            Task.WaitAll(probeTasks.ToArray(), 9000);
-
+            // 2) Прямая параллельная TLS-проверка на YouTube (16 потоков, без создания TcpListener!)
+            List<ProxyServer> working = ProbeWorkingFast(top, 16, 2000, 3, 400, 3200);
             if (working.Count == 0)
             {
                 error = "Рабочий прокси для YouTube не найден — попробуйте ещё раз.";
                 return new List<ProxyServer>();
             }
 
-            working.Sort(delegate (ProxyServer a, ProxyServer b) { return a.PingMs.CompareTo(b.PingMs); });
+            RememberWorking(working);
             return working;
         }
     }

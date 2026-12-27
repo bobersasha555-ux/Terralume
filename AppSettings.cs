@@ -58,6 +58,7 @@ namespace TerraLume
         public bool ShortcutLabels = true;
         public bool ShowHomePlayer = true;
         public string HomePlayerPos = "bottom";     // "bottom" | "bottom-right" | "top-left"
+        public string HomeVideoCorner = "center";   // "center" | "tl" | "tr" | "bl" | "br"
         public bool ShowHomeShortcuts = true;
         public bool ShowHomeChats = true;
 
@@ -293,6 +294,11 @@ namespace TerraLume
                 string pp = Convert.ToString(v).ToLowerInvariant();
                 if (pp == "bottom" || pp == "bottom-right" || pp == "top-left") HomePlayerPos = pp;
             }
+            if (dict.TryGetValue("home_video_corner", out v) && v != null)
+            {
+                string vc = Convert.ToString(v).ToLowerInvariant();
+                if (vc == "center" || vc == "tl" || vc == "tr" || vc == "bl" || vc == "br") HomeVideoCorner = vc;
+            }
             if (dict.TryGetValue("show_home_shortcuts", out v) && v != null) ShowHomeShortcuts = Convert.ToBoolean(v);
             if (dict.TryGetValue("show_home_chats", out v) && v != null) ShowHomeChats = Convert.ToBoolean(v);
 
@@ -361,6 +367,7 @@ namespace TerraLume
             dict["shortcut_labels"] = ShortcutLabels;
             dict["show_home_player"] = ShowHomePlayer;
             dict["home_player_pos"] = HomePlayerPos;
+            dict["home_video_corner"] = HomeVideoCorner ?? "center";
             dict["show_home_shortcuts"] = ShowHomeShortcuts;
             dict["show_home_chats"] = ShowHomeChats;
             dict["show_ai_overview"] = ShowAiOverview;
