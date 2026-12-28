@@ -77,6 +77,7 @@ namespace TerraLume
         public readonly Stack<string> BackStack = new Stack<string>();
         public readonly Stack<string> ForwardStack = new Stack<string>();
         public bool IsNavigatingHistory;
+        public int BlockedAds;
     }
 
     internal sealed class MainForm : Form
@@ -157,6 +158,21 @@ namespace TerraLume
         private readonly PictureBox _vpnBtn;
         private readonly VpnPopover _vpnPopover;
         private bool _vpnHover;
+        private readonly PictureBox _adblockBtn;
+        private readonly AdBlockPopover _adblockPopover;
+        private bool _adblockHover;
+        private int _totalBlockedAds;
+        private readonly PictureBox _downloadsBtn;
+        private readonly DownloadsPopover _downloadsPopover;
+        private bool _downloadsHover;
+        private bool _downloadsDot;
+        private readonly PictureBox _passwordsBtn;
+        private readonly PasswordsPopover _passwordsPopover;
+        private bool _passwordsHover;
+        private readonly System.Windows.Forms.Timer _iconAnimTimer;
+        private float _abScale = 1f, _vpnScale = 1f, _dlScale = 1f, _pwScale = 1f, _avScale = 1f;
+        private bool _avatarHover;
+        private DateTime _lastChatTouchUtc = DateTime.MinValue;
         private readonly ProfilePopover _profilePopover;
         private UserProfile _profile;
         private byte[] _pendingRegAvatarBytes;
@@ -267,6 +283,10 @@ namespace TerraLume
         private LowLevelKeyboardProc _kbHookProc;
         private volatile bool _recordingBind;
         private int _lastHookTick;
+        private static readonly int[] ZoomSteps = new int[] { 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300 };
+        private Form _zoomPopup;
+        private Label _zoomPopupLbl;
+        private System.Windows.Forms.Timer _zoomPopupTimer;
         private int _lastHookVk;
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_NOSIZE = 0x0001;
@@ -326,7 +346,7 @@ namespace TerraLume
             // Одна поисковая строка
             _searchRow = new Panel();
             _searchRow.Dock = DockStyle.Top;
-            _searchRow.Height = 62;
+            _searchRow.Height = 56;
             _searchRow.BackColor = Color.White;
             _searchRow.Paint += delegate (object s, PaintEventArgs e)
             {
@@ -363,11 +383,13 @@ namespace TerraLume
 
             // Аватарка профиля по центру верхней панели (показывается на Главной и Новой вкладке)
             _avatarBtn = new PictureBox();
-            _avatarBtn.Size = new Size(34, 34);
-            _avatarBtn.SizeMode = PictureBoxSizeMode.StretchImage;
+            _avatarBtn.Size = new Size(44, 44);
             _avatarBtn.Cursor = Cursors.Hand;
             _avatarBtn.Visible = false;
-            _avatarBtn.Location = new Point((_searchRow.Width - 34) / 2, 6);
+            _avatarBtn.Location = new Point((_searchRow.Width - 44) / 2, 0);
+            _avatarBtn.MouseEnter += delegate { _avatarHover = true; StartIconAnim(); };
+            _avatarBtn.MouseLeave += delegate { _avatarHover = false; StartIconAnim(); };
+            _avatarBtn.Paint += PaintAvatarIcon;
             _avatarBtn.Click += ShowProfileMenu;
 
             _avatarEmailLbl = new Label();
@@ -375,27 +397,119 @@ namespace TerraLume
             _avatarEmailLbl.UseMnemonic = false;
             _avatarEmailLbl.AutoEllipsis = true;
             _avatarEmailLbl.TextAlign = ContentAlignment.TopCenter;
-            _avatarEmailLbl.Font = new Font("Segoe UI", 8f);
+            _avatarEmailLbl.Font = new Font("Segoe UI", 7.5f);
             _avatarEmailLbl.Size = new Size(220, 18);
             _avatarEmailLbl.Cursor = Cursors.Hand;
             _avatarEmailLbl.Visible = false;
             _avatarEmailLbl.Click += ShowProfileMenu;
 
+            // Круглый значок блокировщика рекламы слева от аватарки
+            _adblockPopover = new AdBlockPopover();
+            _adblockPopover.ToggleRequested += delegate
+            {
+                _cfg.AdBlockEnabled = !_cfg.AdBlockEnabled;
+                _cfg.Save();
+                UpdateAdBlockBtn();
+                BrowserTab ct = CurrentTab();
+                if (_adblockPopover.Visible)
+                    _adblockPopover.UpdateState(_cfg.AdBlockEnabled, _cfg.IsDark, _cfg.AccentColor, ct != null ? ct.BlockedAds : 0, _totalBlockedAds);
+                if (!_showingHome && ct != null && ct.Ready && ct.LogicalUrl != null &&
+                    !ct.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                {
+                    ReloadTab(ct);
+                }
+            };
+            _adblockBtn = new PictureBox();
+            _adblockBtn.Size = new Size(42, 42);
+            _adblockBtn.Cursor = Cursors.Hand;
+            _adblockBtn.BackColor = Color.Transparent;
+            ToolTip abTip = new ToolTip();
+            abTip.SetToolTip(_adblockBtn, "Блокировщик рекламы");
+            _adblockBtn.MouseEnter += delegate { _adblockHover = true; StartIconAnim(); _adblockBtn.Invalidate(); };
+            _adblockBtn.MouseLeave += delegate { _adblockHover = false; StartIconAnim(); _adblockBtn.Invalidate(); };
+            _adblockBtn.Paint += PaintAdBlockIcon;
+            _adblockBtn.Click += delegate
+            {
+                if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
+                if (_profilePopover != null && _profilePopover.Visible) _profilePopover.HideImmediate();
+                BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
+                _adblockPopover.ToggleFromAnchor(_adblockBtn, this, _cfg.AdBlockEnabled, _cfg.IsDark, _cfg.AccentColor, ct != null ? ct.BlockedAds : 0, _totalBlockedAds);
+            };
+
             // Круглый значок VPN (щит) справа от аватарки + плавно вылетающее окошко со всеми настройками VPN
             _vpnPopover = new VpnPopover();
             _vpnPopover.RouteStateChanged += delegate { UpdateVpnBtnTheme(); };
             _vpnBtn = new PictureBox();
-            _vpnBtn.Size = new Size(34, 34);
+            _vpnBtn.Size = new Size(42, 42);
             _vpnBtn.Cursor = Cursors.Hand;
             _vpnBtn.BackColor = Color.Transparent;
             ToolTip vpnTip = new ToolTip();
             vpnTip.SetToolTip(_vpnBtn, "VPN");
-            _vpnBtn.MouseEnter += delegate { _vpnHover = true; _vpnBtn.Invalidate(); };
-            _vpnBtn.MouseLeave += delegate { _vpnHover = false; _vpnBtn.Invalidate(); };
+            _vpnBtn.MouseEnter += delegate { _vpnHover = true; StartIconAnim(); _vpnBtn.Invalidate(); };
+            _vpnBtn.MouseLeave += delegate { _vpnHover = false; StartIconAnim(); _vpnBtn.Invalidate(); };
             _vpnBtn.Paint += PaintVpnIcon;
             _vpnBtn.Click += async delegate
             {
+                if (_adblockPopover != null && _adblockPopover.Visible) _adblockPopover.Hide();
+                if (_downloadsPopover != null && _downloadsPopover.Visible) _downloadsPopover.Hide();
+                if (_passwordsPopover != null && _passwordsPopover.Visible) _passwordsPopover.Hide();
                 await _vpnPopover.ToggleFromAnchorAsync(_vpnBtn, this);
+            };
+
+            // Кнопка меню загрузок и менеджер паролей на правой стороне панели
+            _downloadsPopover = new DownloadsPopover();
+            _downloadsBtn = new PictureBox();
+            _downloadsBtn.Size = new Size(42, 42);
+            _downloadsBtn.Cursor = Cursors.Hand;
+            _downloadsBtn.BackColor = Color.Transparent;
+            ToolTip dlTip = new ToolTip();
+            dlTip.SetToolTip(_downloadsBtn, "Загрузки");
+            _downloadsBtn.MouseEnter += delegate { _downloadsHover = true; StartIconAnim(); _downloadsBtn.Invalidate(); };
+            _downloadsBtn.MouseLeave += delegate { _downloadsHover = false; StartIconAnim(); _downloadsBtn.Invalidate(); };
+            _downloadsBtn.Paint += PaintDownloadsIcon;
+            _downloadsBtn.Click += delegate
+            {
+                _downloadsDot = false;
+                _downloadsBtn.Invalidate();
+                if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
+                if (_adblockPopover != null && _adblockPopover.Visible) _adblockPopover.Hide();
+                if (_passwordsPopover != null && _passwordsPopover.Visible) _passwordsPopover.Hide();
+                if (_profilePopover != null && _profilePopover.Visible) _profilePopover.HideImmediate();
+                _downloadsPopover.ToggleFromAnchor(_downloadsBtn, this, _cfg.IsDark, _cfg.AccentColor);
+            };
+
+            _passwordsPopover = new PasswordsPopover();
+            _passwordsPopover.SavedChanged += delegate { if (_passwordsBtn != null) _passwordsBtn.Invalidate(); };
+            _passwordsPopover.AutofillRequested += delegate (string login, string pass)
+            {
+                BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
+                if (ct == null || !ct.Ready || ct.View == null || ct.View.IsDisposed) return;
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+                string lJs = jss.Serialize(login ?? "");
+                string pJs = jss.Serialize(pass ?? "");
+                string script = "(function(){var L=" + lJs + ",P=" + pJs + ";function setV(el,v){if(!el)return;var s=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value').set;if(s)s.call(el,v);else el.value=v;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));}var pws=document.querySelectorAll('input[type=password]');if(pws.length){var pw=pws[0];setV(pw,P);if(L){var f=pw.form||document;var us=f.querySelectorAll('input[type=email],input[type=text],input[name*=user i],input[name*=login i],input[name*=mail i]');for(var i=0;i<us.length;i++){if(us[i]!==pw&&us[i].offsetParent!==null){setV(us[i],L);break;}}}}})();";
+                try { ct.View.CoreWebView2.ExecuteScriptAsync(script); } catch { }
+            };
+            _passwordsBtn = new PictureBox();
+            _passwordsBtn.Size = new Size(42, 42);
+            _passwordsBtn.Cursor = Cursors.Hand;
+            _passwordsBtn.BackColor = Color.Transparent;
+            ToolTip pwTip = new ToolTip();
+            pwTip.SetToolTip(_passwordsBtn, "Менеджер паролей");
+            _passwordsBtn.MouseEnter += delegate { _passwordsHover = true; StartIconAnim(); _passwordsBtn.Invalidate(); };
+            _passwordsBtn.MouseLeave += delegate { _passwordsHover = false; StartIconAnim(); _passwordsBtn.Invalidate(); };
+            _iconAnimTimer = new System.Windows.Forms.Timer { Interval = 14 };
+            _iconAnimTimer.Tick += OnIconAnimTick;
+            _passwordsBtn.Paint += PaintPasswordsIcon;
+            _passwordsBtn.Click += delegate
+            {
+                if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
+                if (_adblockPopover != null && _adblockPopover.Visible) _adblockPopover.Hide();
+                if (_downloadsPopover != null && _downloadsPopover.Visible) _downloadsPopover.Hide();
+                if (_profilePopover != null && _profilePopover.Visible) _profilePopover.HideImmediate();
+                BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
+                string curUrl = (ct != null) ? (ct.LogicalUrl ?? "") : "";
+                _passwordsPopover.ToggleFromAnchor(_passwordsBtn, this, _cfg.IsDark, _cfg.AccentColor, curUrl);
             };
 
             _profilePopover = new ProfilePopover();
@@ -548,9 +662,12 @@ namespace TerraLume
             _searchRow.Controls.Add(_fwdBtn);
             _searchRow.Controls.Add(_reloadBtn);
             _searchRow.Controls.Add(_addrWrap);
+            _searchRow.Controls.Add(_adblockBtn);
             _searchRow.Controls.Add(_avatarBtn);
             _searchRow.Controls.Add(_avatarEmailLbl);
             _searchRow.Controls.Add(_vpnBtn);
+            _searchRow.Controls.Add(_passwordsBtn);
+            _searchRow.Controls.Add(_downloadsBtn);
             _searchRow.Controls.Add(_menuBtn);
 
             // Тонкая полоса загрузки
@@ -961,6 +1078,31 @@ namespace TerraLume
                         // Все остальные бинды работают независимо от того, какая вкладка или поле ввода в фокусе
                         if (!_showingWelcome && GetForegroundWindow() == Handle)
                         {
+                            // Масштабирование Ctrl + '+' / '-' / '0' (по умолчанию 100%)
+                            if (ctrl && !alt && !win)
+                            {
+                                int zDir = 0;
+                                bool zReset = false;
+                                if (mainKey == Keys.Oemplus || mainKey == Keys.Add) zDir = 1;
+                                else if (mainKey == Keys.OemMinus || mainKey == Keys.Subtract) zDir = -1;
+                                else if (mainKey == Keys.D0 || mainKey == Keys.NumPad0) zReset = true;
+                                if (zDir != 0 || zReset)
+                                {
+                                    int nowZ = Environment.TickCount;
+                                    if (vk != _lastHookVk || unchecked(nowZ - _lastHookTick) > 65)
+                                    {
+                                        _lastHookVk = vk;
+                                        _lastHookTick = nowZ;
+                                        BeginInvoke((Action)(delegate
+                                        {
+                                            if (_closing || IsDisposed) return;
+                                            if (zReset) SetActiveZoom(100);
+                                            else AdjustActiveZoom(zDir);
+                                        }));
+                                    }
+                                    return (IntPtr)1;
+                                }
+                            }
                             for (int i = 1; i < HookBindOrder.Length; i++)
                             {
                                 string bid = HookBindOrder[i];
@@ -1892,11 +2034,228 @@ namespace TerraLume
             _vpnPopover.ApplyTheme();
         }
 
+        private void UpdateAdBlockBtn()
+        {
+            if (_adblockBtn == null) return;
+            _adblockBtn.BackColor = _cfg.IsDark ? Color.FromArgb(53, 54, 58) : Color.White;
+            _adblockBtn.Invalidate();
+            if (_adblockPopover != null && _adblockPopover.Visible)
+            {
+                BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
+                _adblockPopover.UpdateState(_cfg.AdBlockEnabled, _cfg.IsDark, _cfg.AccentColor, ct != null ? ct.BlockedAds : 0, _totalBlockedAds);
+            }
+        }
+
+        private void StartIconAnim()
+        {
+            if (_iconAnimTimer != null && !_iconAnimTimer.Enabled)
+                _iconAnimTimer.Start();
+        }
+
+        private static bool StepScale(ref float cur, bool hov, Control c)
+        {
+            float tgt = hov ? 1.18f : 1.0f;
+            float diff = tgt - cur;
+            if (Math.Abs(diff) < 0.004f)
+            {
+                if (cur != tgt) { cur = tgt; if (c != null) c.Invalidate(); }
+                return false;
+            }
+            cur += diff * 0.28f;
+            if (c != null) c.Invalidate();
+            return true;
+        }
+
+        private void OnIconAnimTick(object sender, EventArgs e)
+        {
+            bool any = false;
+            any |= StepScale(ref _abScale, _adblockHover, _adblockBtn);
+            any |= StepScale(ref _vpnScale, _vpnHover, _vpnBtn);
+            any |= StepScale(ref _dlScale, _downloadsHover, _downloadsBtn);
+            any |= StepScale(ref _pwScale, _passwordsHover, _passwordsBtn);
+            any |= StepScale(ref _avScale, _avatarHover, _avatarBtn);
+            if (!any) _iconAnimTimer.Stop();
+        }
+
+        private void PaintAvatarIcon(object sender, PaintEventArgs e)
+        {
+            if (_avatarBtn == null || _avatarBtn.Image == null) return;
+            Graphics g = e.Graphics;
+            g.Clear(_cfg.IsDark ? Color.FromArgb(53, 54, 58) : Color.White);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            float sz = 36f * _avScale;
+            float x = (_avatarBtn.Width - sz) * 0.5f;
+            float y = (_avatarBtn.Height - sz) * 0.5f;
+            using (GraphicsPath gp = new GraphicsPath())
+            {
+                gp.AddEllipse(x, y, sz, sz);
+                g.SetClip(gp);
+                g.DrawImage(_avatarBtn.Image, x, y, sz, sz);
+                g.ResetClip();
+            }
+            if (_avatarHover)
+            {
+                using (Pen rp = new Pen(_cfg.AccentColor, 1.5f))
+                    g.DrawEllipse(rp, x, y, sz, sz);
+            }
+        }
+
+        private void PaintAdBlockIcon(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            g.TranslateTransform(_adblockBtn.Width * 0.5f, _adblockBtn.Height * 0.5f);
+            g.ScaleTransform(_abScale, _abScale);
+            g.TranslateTransform(-16.5f, -16.5f);
+            bool dark = _cfg.IsDark;
+            bool on = _cfg.AdBlockEnabled;
+            Color onCol = Color.FromArgb(16, 185, 129);
+            Color bgCircle = on
+                ? Color.FromArgb(dark ? 42 : 28, onCol.R, onCol.G, onCol.B)
+                : (_adblockHover
+                    ? (dark ? Color.FromArgb(72, 75, 80) : Color.FromArgb(232, 234, 237))
+                    : (dark ? Color.FromArgb(41, 42, 45) : Color.FromArgb(241, 243, 244)));
+            Color borderCol = on
+                ? (_adblockHover ? Color.FromArgb(52, 211, 153) : onCol)
+                : (_adblockHover
+                    ? _cfg.AccentColor
+                    : (dark ? Color.FromArgb(80, 84, 90) : Color.FromArgb(210, 213, 218)));
+            Color fgCol = on
+                ? (dark ? Color.FromArgb(52, 211, 153) : Color.FromArgb(5, 150, 105))
+                : (dark ? Color.FromArgb(190, 196, 204) : Color.FromArgb(95, 100, 108));
+
+            using (SolidBrush br = new SolidBrush(bgCircle))
+                g.FillEllipse(br, 1, 1, 31, 31);
+            using (Pen bp = new Pen(borderCol, 1.2f))
+                g.DrawEllipse(bp, 1, 1, 31, 31);
+
+            // Перечёркнутый круг (блокировка рекламы)
+            using (Pen ip = new Pen(fgCol, 1.8f))
+            {
+                ip.StartCap = LineCap.Round;
+                ip.EndCap = LineCap.Round;
+                g.DrawEllipse(ip, 9.5f, 9.5f, 14f, 14f);
+                if (on)
+                    g.DrawLine(ip, 12.2f, 20.8f, 20.8f, 12.2f);
+            }
+
+            // Компактный счётчик заблокированной рекламы на активной вкладке
+            BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
+            int cnt = (on && ct != null) ? ct.BlockedAds : 0;
+            if (cnt > 0)
+            {
+                string txt = cnt > 99 ? "99+" : cnt.ToString();
+                using (Font bf = new Font("Segoe UI", 6.2f, FontStyle.Bold))
+                {
+                    float bw = Math.Max(14f, g.MeasureString(txt, bf).Width + 2f);
+                    float bh = 12f;
+                    RectangleF badge = new RectangleF(Width >= 0 ? (33f - bw) : 18f, 0f, bw, bh);
+                    using (GraphicsPath gp = new GraphicsPath())
+                    {
+                        float d = bh;
+                        gp.AddArc(badge.Left, badge.Top, d, d, 90, 180);
+                        gp.AddArc(badge.Right - d, badge.Top, d, d, 270, 180);
+                        gp.CloseFigure();
+                        using (SolidBrush bb = new SolidBrush(onCol))
+                            g.FillPath(bb, gp);
+                    }
+                    using (SolidBrush wb = new SolidBrush(Color.White))
+                    using (StringFormat csf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                        g.DrawString(txt, bf, wb, badge, csf);
+                }
+            }
+        }
+
+        private void TriggerDownloadFly(string fileName)
+        {
+            if (_closing || IsDisposed || _downloadsBtn == null) return;
+            DownloadFlyForm.Play(this, _downloadsBtn, _cfg.AccentColor, _cfg.IsDark, fileName, delegate
+            {
+                if (_closing || IsDisposed) return;
+                _dlScale = 1.34f;
+                StartIconAnim();
+                if (_downloadsBtn != null) _downloadsBtn.Invalidate();
+            });
+        }
+
+        private void PaintDownloadsIcon(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TranslateTransform(_downloadsBtn.Width * 0.5f, _downloadsBtn.Height * 0.5f);
+            g.ScaleTransform(_dlScale, _dlScale);
+            g.TranslateTransform(-16.5f, -16.5f);
+            bool dark = _cfg.IsDark;
+            bool active;
+            double prog = DownloadsStore.GetActiveProgress(out active);
+            Color bgCircle = _downloadsHover
+                ? (dark ? Color.FromArgb(72, 75, 80) : Color.FromArgb(232, 234, 237))
+                : (dark ? Color.FromArgb(41, 42, 45) : Color.FromArgb(241, 243, 244));
+            Color borderCol = _downloadsHover ? _cfg.AccentColor : (dark ? Color.FromArgb(80, 84, 90) : Color.FromArgb(210, 213, 218));
+            Color fg = active ? _cfg.AccentColor : (dark ? Color.FromArgb(226, 230, 235) : Color.FromArgb(65, 70, 76));
+
+            using (SolidBrush br = new SolidBrush(bgCircle)) g.FillEllipse(br, 1, 1, 31, 31);
+            using (Pen bp = new Pen(borderCol, 1.2f)) g.DrawEllipse(bp, 1, 1, 31, 31);
+            if (active && prog >= 0)
+            {
+                using (Pen pp = new Pen(_cfg.AccentColor, 2.2f))
+                    g.DrawArc(pp, 1.5f, 1.5f, 30f, 30f, -90f, (float)(prog * 360.0));
+            }
+            using (Pen ip = new Pen(fg, 1.8f))
+            {
+                ip.StartCap = LineCap.Round; ip.EndCap = LineCap.Round; ip.LineJoin = LineJoin.Round;
+                g.DrawLine(ip, 16.5f, 9.5f, 16.5f, 18.5f);
+                g.DrawLines(ip, new PointF[] { new PointF(12.5f, 15.0f), new PointF(16.5f, 19.2f), new PointF(20.5f, 15.0f) });
+                g.DrawLine(ip, 11.2f, 22.8f, 21.8f, 22.8f);
+            }
+            if (_downloadsDot)
+            {
+                using (SolidBrush db = new SolidBrush(_cfg.AccentColor))
+                    g.FillEllipse(db, 24, 3, 7, 7);
+            }
+        }
+
+        private void PaintPasswordsIcon(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TranslateTransform(_passwordsBtn.Width * 0.5f, _passwordsBtn.Height * 0.5f);
+            g.ScaleTransform(_pwScale, _pwScale);
+            g.TranslateTransform(-16.5f, -16.5f);
+            bool dark = _cfg.IsDark;
+            BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
+            bool hasMatch = (ct != null && !string.IsNullOrEmpty(ct.LogicalUrl) &&
+                !ct.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase) &&
+                PasswordStore.HasForHost(ct.LogicalUrl));
+            Color bgCircle = _passwordsHover
+                ? (dark ? Color.FromArgb(72, 75, 80) : Color.FromArgb(232, 234, 237))
+                : (dark ? Color.FromArgb(41, 42, 45) : Color.FromArgb(241, 243, 244));
+            Color borderCol = (_passwordsHover || hasMatch) ? _cfg.AccentColor : (dark ? Color.FromArgb(80, 84, 90) : Color.FromArgb(210, 213, 218));
+            Color fg = hasMatch ? _cfg.AccentColor : (dark ? Color.FromArgb(226, 230, 235) : Color.FromArgb(65, 70, 76));
+
+            using (SolidBrush br = new SolidBrush(bgCircle)) g.FillEllipse(br, 1, 1, 31, 31);
+            using (Pen bp = new Pen(borderCol, 1.2f)) g.DrawEllipse(bp, 1, 1, 31, 31);
+            // Ключик
+            using (Pen kp = new Pen(fg, 1.7f))
+            {
+                kp.StartCap = LineCap.Round; kp.EndCap = LineCap.Round;
+                g.DrawEllipse(kp, 9.2f, 13.0f, 7.6f, 7.6f);
+                g.DrawLine(kp, 16.4f, 15.2f, 23.0f, 11.4f);
+                g.DrawLine(kp, 20.6f, 12.8f, 22.0f, 15.2f);
+                g.DrawLine(kp, 23.0f, 11.4f, 24.1f, 13.4f);
+            }
+        }
+
         private void UpdateVpnBtnTheme()
         {
             if (_vpnBtn == null) return;
             _vpnBtn.BackColor = _cfg.IsDark ? Color.FromArgb(53, 54, 58) : Color.White;
             _vpnBtn.Invalidate();
+            UpdateAdBlockBtn();
+            if (_downloadsBtn != null) { _downloadsBtn.BackColor = _vpnBtn.BackColor; _downloadsBtn.Invalidate(); }
+            if (_passwordsBtn != null) { _passwordsBtn.BackColor = _vpnBtn.BackColor; _passwordsBtn.Invalidate(); }
             UpdateVpnPopoverState();
         }
 
@@ -1904,6 +2263,9 @@ namespace TerraLume
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TranslateTransform(_vpnBtn.Width * 0.5f, _vpnBtn.Height * 0.5f);
+            g.ScaleTransform(_vpnScale, _vpnScale);
+            g.TranslateTransform(-16.5f, -16.5f);
             bool dark = _cfg.IsDark;
             bool on = ProxyStore.Enabled;
             Color green = Color.FromArgb(16, 185, 129);
@@ -2282,18 +2644,18 @@ namespace TerraLume
         {
             if (_profile == null) return;
             Image old = _avatarBtn.Image;
-            _avatarBtn.Image = AuthService.LoadAvatarBitmap(_profile, 34, _cfg.AccentColor);
+            _avatarBtn.Image = AuthService.LoadAvatarBitmap(_profile, 38, _cfg.AccentColor);
             if (old != null) old.Dispose();
             string header = string.IsNullOrEmpty(_profile.Username)
                 ? (string.IsNullOrEmpty(_profile.Email) ? _profile.Name : (_profile.Name + " (" + _profile.Email + ")"))
                 : (_profile.Name + " (@" + _profile.Username + ")");
-            string emailText = !string.IsNullOrEmpty(_profile.Email)
-                ? _profile.Email
-                : (!string.IsNullOrEmpty(_profile.Username) ? ("@" + _profile.Username) : _profile.Name);
-            _avatarEmailLbl.Text = emailText;
+            string subText = !string.IsNullOrEmpty(_profile.Username)
+                ? ("@" + _profile.Username)
+                : (!string.IsNullOrEmpty(_profile.Login) ? _profile.Login : (!string.IsNullOrEmpty(_profile.Name) ? _profile.Name : _profile.Email));
+            _avatarEmailLbl.Text = subText;
             ToolTip tt = new ToolTip();
             tt.SetToolTip(_avatarBtn, header);
-            tt.SetToolTip(_avatarEmailLbl, emailText);
+            tt.SetToolTip(_avatarEmailLbl, header);
             LayoutSearchRow();
         }
 
@@ -3184,10 +3546,12 @@ namespace TerraLume
             _fwdBtn.Location = new Point(44, (barH - _fwdBtn.Height) / 2);
             _reloadBtn.Location = new Point(78, (barH - _reloadBtn.Height) / 2);
             _menuBtn.Location = new Point(barW - 42, (barH - _menuBtn.Height) / 2);
+            _downloadsBtn.Location = new Point(_menuBtn.Left - _downloadsBtn.Width - 2, (barH - _downloadsBtn.Height) / 2);
+            _passwordsBtn.Location = new Point(_downloadsBtn.Left - _passwordsBtn.Width + 2, (barH - _passwordsBtn.Height) / 2);
 
             _avatarBtn.Visible = (_profile != null);
             int avX = (barW - _avatarBtn.Width) / 2;
-            int avY = (_profile != null && !string.IsNullOrEmpty(_avatarEmailLbl.Text)) ? 6 : ((barH - _avatarBtn.Height) / 2);
+            int avY = (_profile != null && !string.IsNullOrEmpty(_avatarEmailLbl.Text)) ? 0 : ((barH - _avatarBtn.Height) / 2);
             _avatarBtn.Location = new Point(avX, avY);
 
             bool showEmail = (_profile != null && !string.IsNullOrEmpty(_avatarEmailLbl.Text));
@@ -3198,17 +3562,19 @@ namespace TerraLume
                 int maxW = Math.Max(80, Math.Min(280, barW - 260));
                 int lblW = Math.Max(80, Math.Min(maxW, desiredW));
                 int lblX = (barW - lblW) / 2;
-                _avatarEmailLbl.Size = new Size(lblW, 18);
-                _avatarEmailLbl.Location = new Point(lblX, _avatarBtn.Bottom + 1);
+                _avatarEmailLbl.Size = new Size(lblW, 14);
+                _avatarEmailLbl.Location = new Point(lblX, barH - 15);
             }
 
-            int vpnX = _avatarBtn.Visible ? (_avatarBtn.Right + 10) : ((barW - _vpnBtn.Width) / 2);
+            int vpnX = _avatarBtn.Visible ? (_avatarBtn.Right + 4) : ((barW - _vpnBtn.Width) / 2);
             _vpnBtn.Visible = true;
-            _vpnBtn.Location = new Point(vpnX, _avatarBtn.Top);
+            _vpnBtn.Location = new Point(vpnX, (barH - _vpnBtn.Height) / 2);
 
-            int centerLimit = _avatarBtn.Visible
-                ? (showEmail ? Math.Min(_avatarBtn.Left, _avatarEmailLbl.Left) : _avatarBtn.Left)
-                : _vpnBtn.Left;
+            int abAnchorRight = _avatarBtn.Visible ? _avatarBtn.Left : _vpnBtn.Left;
+            _adblockBtn.Visible = true;
+            _adblockBtn.Location = new Point(abAnchorRight - _adblockBtn.Width - 4, (barH - _adblockBtn.Height) / 2);
+
+            int centerLimit = Math.Min(_adblockBtn.Left, showEmail ? _avatarEmailLbl.Left : _adblockBtn.Left);
             int maxLeft = Math.Max(0, centerLimit - 116 - 20);
             int compactW = Math.Min(320, maxLeft);
             _addrWrap.Visible = (compactW >= 110);
@@ -3394,8 +3760,14 @@ namespace TerraLume
                 {
                     string myUser = _profile != null ? (_profile.Username ?? "") : "";
                     if (string.IsNullOrEmpty(myUser)) return;
+                    string myNameSync = _profile != null ? (_profile.Name ?? myUser) : myUser;
+                    string myAvSync = AuthService.BuildSmallAvatarDataUri(_profile);
+                    bool doTouch = (DateTime.UtcNow - _lastChatTouchUtc).TotalSeconds >= 14.0;
+                    if (doTouch) _lastChatTouchUtc = DateTime.UtcNow;
                     Task.Factory.StartNew(delegate
                     {
+                        if (doTouch)
+                            ChatBackend.RegisterOrTouchUser(myUser, myNameSync, myAvSync);
                         bool ok;
                         List<OnlineMessage> msgs = ChatBackend.FetchAllForUser(myUser, out ok);
                         if (_closing || IsDisposed || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
@@ -3414,26 +3786,200 @@ namespace TerraLume
                             md["to"] = msgs[i].ToUser;
                             md["text"] = msgs[i].Body;
                             md["ts"] = msgs[i].TsMs;
+                            md["read"] = msgs[i].IsRead;
                             arr.Add(md);
                         }
                         Dictionary<string, string> avatarsMap = new Dictionary<string, string>();
-                        Dictionary<string, string> usersMap = ok ? ChatBackend.GetUsersInfo(peerList, out avatarsMap) : new Dictionary<string, string>();
+                        Dictionary<string, object> presenceMap = new Dictionary<string, object>();
+                        Dictionary<string, string> usersMap = ok ? ChatBackend.GetUsersFull(peerList, out avatarsMap, out presenceMap) : new Dictionary<string, string>();
                         Dictionary<string, object> payload = new Dictionary<string, object>();
                         payload["type"] = "chat_sync";
                         payload["ok"] = ok;
                         payload["messages"] = arr;
                         payload["users"] = usersMap;
                         payload["avatars"] = avatarsMap;
+                        payload["presence"] = presenceMap;
+                        payload["nowMs"] = AuthService.NowUnixMs();
                         try
                         {
                             BeginInvoke((Action)(delegate
                             {
                                 if (_closing || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
-                                _homeView.CoreWebView2.PostWebMessageAsJson(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(payload));
+                                var serSync = new System.Web.Script.Serialization.JavaScriptSerializer();
+                                serSync.MaxJsonLength = 8 * 1024 * 1024;
+                                _homeView.CoreWebView2.PostWebMessageAsJson(serSync.Serialize(payload));
                             }));
                         }
                         catch { }
                     });
+                    return;
+                }
+                if (act == "chat_typing")
+                {
+                    string myUser = _profile != null ? (_profile.Username ?? "") : "";
+                    object oPeer;
+                    string peer = msg.TryGetValue("to", out oPeer) ? Convert.ToString(oPeer) : "";
+                    if (!string.IsNullOrEmpty(myUser))
+                        Task.Factory.StartNew(delegate { ChatBackend.SetTyping(myUser, peer); });
+                    return;
+                }
+                if (act == "chat_mark_read")
+                {
+                    string myUser = _profile != null ? (_profile.Username ?? "") : "";
+                    object oPeer;
+                    string peer = msg.TryGetValue("peer", out oPeer) ? Convert.ToString(oPeer) : "";
+                    if (!string.IsNullOrEmpty(myUser) && !string.IsNullOrEmpty(peer))
+                        Task.Factory.StartNew(delegate { ChatBackend.MarkRead(myUser, peer); });
+                    return;
+                }
+                if (act == "open_chat_link")
+                {
+                    object oU;
+                    string u = msg.TryGetValue("url", out oU) ? (Convert.ToString(oU) ?? "").Trim() : "";
+                    if (u.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || u.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                        BeginInvoke((Action)(delegate { AddTab(u, true); }));
+                    return;
+                }
+                if (act == "fetch_link_preview")
+                {
+                    object oU;
+                    string u = msg.TryGetValue("url", out oU) ? (Convert.ToString(oU) ?? "").Trim() : "";
+                    if (!u.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && !u.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                        return;
+                    Task.Factory.StartNew(delegate
+                    {
+                        LinkPreviewInfo lp = ChatBackend.FetchLinkPreview(u);
+                        if (lp == null || _closing || IsDisposed || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
+                        Dictionary<string, object> p = new Dictionary<string, object>();
+                        p["type"] = "link_preview";
+                        p["url"] = u;
+                        p["domain"] = lp.Domain;
+                        p["title"] = lp.Title;
+                        p["desc"] = lp.Description;
+                        try
+                        {
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (_closing || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
+                                _homeView.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(p));
+                            }));
+                        }
+                        catch { }
+                    });
+                    return;
+                }
+                if (act == "pick_chat_attachment")
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        try
+                        {
+                            using (OpenFileDialog ofd = new OpenFileDialog())
+                            {
+                                ofd.Title = "Отправить фото или файл";
+                                ofd.Filter = "Все файлы (*.*)|*.*|Изображения|*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp";
+                                if (ofd.ShowDialog(this) != DialogResult.OK) return;
+                                string path = ofd.FileName;
+                                string ext = (Path.GetExtension(path) ?? "").ToLowerInvariant();
+                                string fname = Path.GetFileName(path) ?? "file";
+                                byte[] raw = File.ReadAllBytes(path);
+                                if (raw == null || raw.Length == 0) return;
+
+                                bool isImg = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" || ext == ".bmp");
+                                string bodyPayload = "";
+                                if (isImg)
+                                {
+                                    using (MemoryStream ms = new MemoryStream(raw))
+                                    using (Image src = Image.FromStream(ms))
+                                    {
+                                        int maxDim = 720;
+                                        double sc = Math.Min(1.0, Math.Min((double)maxDim / src.Width, (double)maxDim / src.Height));
+                                        int nw = Math.Max(1, (int)Math.Round(src.Width * sc));
+                                        int nh = Math.Max(1, (int)Math.Round(src.Height * sc));
+                                        using (Bitmap dst = new Bitmap(nw, nh, PixelFormat.Format24bppRgb))
+                                        {
+                                            using (Graphics g = Graphics.FromImage(dst))
+                                            {
+                                                g.Clear(Color.White);
+                                                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                                g.DrawImage(src, 0, 0, nw, nh);
+                                            }
+                                            using (MemoryStream outMs = new MemoryStream())
+                                            {
+                                                ImageCodecInfo jpg = GetJpegCodec();
+                                                if (jpg != null)
+                                                {
+                                                    using (EncoderParameters ep = new EncoderParameters(1))
+                                                    {
+                                                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 80L);
+                                                        dst.Save(outMs, jpg, ep);
+                                                    }
+                                                }
+                                                else dst.Save(outMs, ImageFormat.Jpeg);
+                                                bodyPayload = "::TL_IMG::data:image/jpeg;base64," + Convert.ToBase64String(outMs.ToArray()) + "::::";
+                                            }
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    if (raw.Length > 360 * 1024)
+                                    {
+                                        MessageBox.Show(this, "Максимальный размер файла для отправки в чат — 360 КБ.", "Файл слишком большой", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                                        return;
+                                    }
+                                    string safeName = fname.Replace("::", "_");
+                                    bodyPayload = "::TL_FILE::" + safeName + "::" + raw.Length + "::application/octet-stream::" + Convert.ToBase64String(raw);
+                                }
+                                if (_homeReady && _homeView != null && !_homeView.IsDisposed)
+                                {
+                                    Dictionary<string, object> ap = new Dictionary<string, object>();
+                                    ap["type"] = "chat_attach_payload";
+                                    ap["body"] = bodyPayload;
+                                    _homeView.CoreWebView2.PostWebMessageAsJson(new JavaScriptSerializer().Serialize(ap));
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            try { MessageBox.Show(this, "Не удалось прикрепить файл: " + ex.Message, "Чаты TerraLume", MessageBoxButtons.OK, MessageBoxIcon.Warning); } catch { }
+                        }
+                    }));
+                    return;
+                }
+                if (act == "save_chat_file")
+                {
+                    object oFn, oB64;
+                    string fname = msg.TryGetValue("name", out oFn) ? (Convert.ToString(oFn) ?? "file") : "file";
+                    string b64 = msg.TryGetValue("b64", out oB64) ? (Convert.ToString(oB64) ?? "") : "";
+                    if (string.IsNullOrEmpty(b64)) return;
+                    if (b64.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int ci = b64.IndexOf(',');
+                        if (ci >= 0) b64 = b64.Substring(ci + 1);
+                    }
+                    BeginInvoke((Action)(delegate
+                    {
+                        try
+                        {
+                            byte[] data = Convert.FromBase64String(b64);
+                            using (SaveFileDialog sfd = new SaveFileDialog())
+                            {
+                                sfd.Title = "Сохранить файл из чата";
+                                sfd.FileName = Path.GetFileName(fname);
+                                if (sfd.ShowDialog(this) == DialogResult.OK)
+                                {
+                                    File.WriteAllBytes(sfd.FileName, data);
+                                    DownloadsStore.RecordCompleted(sfd.FileName, "");
+                                    _downloadsDot = true;
+                                    TriggerDownloadFly(sfd.FileName);
+                                    if (_downloadsBtn != null) _downloadsBtn.Invalidate();
+                                    if (_downloadsPopover != null && _downloadsPopover.Visible) _downloadsPopover.RefreshData();
+                                }
+                            }
+                        }
+                        catch { }
+                    }));
                     return;
                 }
                 if (act == "send_online_msg")
@@ -3467,7 +4013,9 @@ namespace TerraLume
                             BeginInvoke((Action)(delegate
                             {
                                 if (_closing || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
-                                _homeView.CoreWebView2.PostWebMessageAsJson(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(payload));
+                                var serSync = new System.Web.Script.Serialization.JavaScriptSerializer();
+                                serSync.MaxJsonLength = 8 * 1024 * 1024;
+                                _homeView.CoreWebView2.PostWebMessageAsJson(serSync.Serialize(payload));
                             }));
                         }
                         catch { }
@@ -3511,7 +4059,9 @@ namespace TerraLume
                             BeginInvoke((Action)(delegate
                             {
                                 if (_closing || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
-                                _homeView.CoreWebView2.PostWebMessageAsJson(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(payload));
+                                var serSync = new System.Web.Script.Serialization.JavaScriptSerializer();
+                                serSync.MaxJsonLength = 8 * 1024 * 1024;
+                                _homeView.CoreWebView2.PostWebMessageAsJson(serSync.Serialize(payload));
                             }));
                         }
                         catch { }
@@ -3544,7 +4094,9 @@ namespace TerraLume
                             BeginInvoke((Action)(delegate
                             {
                                 if (_closing || !_homeReady || _homeView == null || _homeView.IsDisposed) return;
-                                _homeView.CoreWebView2.PostWebMessageAsJson(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(payload));
+                                var serSync = new System.Web.Script.Serialization.JavaScriptSerializer();
+                                serSync.MaxJsonLength = 8 * 1024 * 1024;
+                                _homeView.CoreWebView2.PostWebMessageAsJson(serSync.Serialize(payload));
                             }));
                         }
                         catch { }
@@ -3763,6 +4315,12 @@ namespace TerraLume
                         BeginInvoke((Action)(delegate { NavigateTab(tab, args.Uri); }));
                         return;
                     }
+                    if (!args.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) &&
+                        !args.Uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        tab.BlockedAds = 0;
+                        if (tab == CurrentTab()) BeginInvoke((Action)(delegate { UpdateAdBlockBtn(); }));
+                    }
                     // Не даём Chromium восстанавливать мёртвый скелетон NavigateToString кнопкой «Назад/Вперёд» (в т.ч. с кнопки мыши)!
                     if (args.NavigationKind == CoreWebView2NavigationKind.BackOrForward &&
                         (args.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
@@ -3790,6 +4348,16 @@ namespace TerraLume
 
                 core.NavigationCompleted += delegate (object s, CoreWebView2NavigationCompletedEventArgs args)
                 {
+                    try
+                    {
+                        if (!tab.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (_cfg.AdBlockEnabled)
+                                core.ExecuteScriptAsync(AdBlocker.CosmeticScript);
+                            core.ExecuteScriptAsync(PasswordStore.CaptureScript);
+                        }
+                    }
+                    catch { }
                     tab.Loading = false;
                     tab.PendingUrl = "";
                     if (tab == CurrentTab())
@@ -3861,10 +4429,103 @@ namespace TerraLume
                     }
                 };
 
+                try
+                {
+                    core.DownloadStarting += delegate (object s, CoreWebView2DownloadStartingEventArgs args)
+                    {
+                        try
+                        {
+                            args.Cancel = false;
+                            args.Handled = true;
+                            CoreWebView2DownloadOperation op = args.DownloadOperation;
+                            long tot = 0;
+                            try { tot = (long)(op.TotalBytesToReceive ?? 0); } catch { }
+                            DownloadEntry entry = DownloadsStore.Add(args.ResultFilePath, op.Uri, tot);
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (_closing || IsDisposed) return;
+                                TriggerDownloadFly(entry.FileName);
+                                _downloadsBtn.Invalidate();
+                                if (_downloadsPopover != null && _downloadsPopover.Visible)
+                                    _downloadsPopover.RefreshData();
+                            }));
+                            op.BytesReceivedChanged += delegate
+                            {
+                                long tr = 0;
+                                try { tr = (long)(op.TotalBytesToReceive ?? 0); } catch { }
+                                DownloadsStore.Update(entry, op.BytesReceived, tr, "downloading", op.ResultFilePath);
+                                BeginInvoke((Action)(delegate
+                                {
+                                    if (_closing || IsDisposed) return;
+                                    _downloadsBtn.Invalidate();
+                                    if (_downloadsPopover != null && _downloadsPopover.Visible)
+                                        _downloadsPopover.RefreshData();
+                                }));
+                            };
+                            op.StateChanged += delegate
+                            {
+                                string st = "downloading";
+                                if (op.State == CoreWebView2DownloadState.Completed) st = "completed";
+                                else if (op.State == CoreWebView2DownloadState.Interrupted) st = "failed";
+                                long tr = 0;
+                                try { tr = (long)(op.TotalBytesToReceive ?? 0); } catch { }
+                                DownloadsStore.Update(entry, op.BytesReceived, tr, st, op.ResultFilePath);
+                                BeginInvoke((Action)(delegate
+                                {
+                                    if (_closing || IsDisposed) return;
+                                    if (st == "completed") _downloadsDot = true;
+                                    _downloadsBtn.Invalidate();
+                                    if (_downloadsPopover != null && _downloadsPopover.Visible)
+                                        _downloadsPopover.RefreshData();
+                                }));
+                            };
+                        }
+                        catch { }
+                    };
+                }
+                catch { }
+
                 core.FaviconChanged += delegate
                 {
                     UpdateTabFaviconAsync(tab);
                 };
+
+                try
+                {
+                    core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+                    core.WebResourceRequested += delegate (object s, CoreWebView2WebResourceRequestedEventArgs args)
+                    {
+                        try
+                        {
+                            if (!_cfg.AdBlockEnabled) return;
+                            if (args.ResourceContext == CoreWebView2WebResourceContext.Document) return;
+                            string reqUri = args.Request != null ? (args.Request.Uri ?? "") : "";
+                            if (AdBlocker.ShouldBlock(reqUri))
+                            {
+                                args.Response = core.Environment.CreateWebResourceResponse(null, 200, "OK", "Content-Type: text/plain");
+                                tab.BlockedAds++;
+                                System.Threading.Interlocked.Increment(ref _totalBlockedAds);
+                                if (tab == CurrentTab())
+                                    BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) UpdateAdBlockBtn(); }));
+                            }
+                        }
+                        catch { }
+                    };
+                    core.DOMContentLoaded += delegate
+                    {
+                        try
+                        {
+                            if (!tab.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (_cfg.AdBlockEnabled)
+                                    core.ExecuteScriptAsync(AdBlocker.CosmeticScript);
+                                core.ExecuteScriptAsync(PasswordStore.CaptureScript);
+                            }
+                        }
+                        catch { }
+                    };
+                }
+                catch { }
 
                 core.IsDocumentPlayingAudioChanged += delegate
                 {
@@ -3907,8 +4568,31 @@ namespace TerraLume
 
                 core.NewWindowRequested += delegate (object s, CoreWebView2NewWindowRequestedEventArgs args)
                 {
+                    string target = args.Uri ?? "";
+                    bool isBlankPopup = string.IsNullOrEmpty(target) || string.Equals(target, "about:blank", StringComparison.OrdinalIgnoreCase);
+                    bool isPopup = (args.WindowFeatures != null && args.WindowFeatures.HasSize)
+                        || isBlankPopup
+                        || IsAuthPopupUrl(target);
+                    if (isPopup && _env != null && !IsDisposed && !_closing)
+                    {
+                        args.Handled = true;
+                        CoreWebView2Deferral def = args.GetDeferral();
+                        int pw = 520, ph = 680;
+                        try
+                        {
+                            if (args.WindowFeatures != null && args.WindowFeatures.HasSize)
+                            {
+                                int fw = (int)args.WindowFeatures.Width;
+                                int fh = (int)args.WindowFeatures.Height;
+                                if (fw >= 320 && fw <= 1100) pw = fw;
+                                if (fh >= 360 && fh <= 900) ph = fh;
+                            }
+                        }
+                        catch { }
+                        OpenAuthPopupAsync(args, def, pw, ph);
+                        return;
+                    }
                     args.Handled = true;
-                    string target = args.Uri;
                     if (!string.IsNullOrEmpty(target))
                         BeginInvoke((Action)(delegate { AddTab(target, true); }));
                 };
@@ -3926,6 +4610,102 @@ namespace TerraLume
             {
                 if (!_closing)
                     MessageBox.Show("Ошибка вкладки: " + ex.Message, AppName);
+            }
+        }
+
+        private static bool IsAuthPopupUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            string u = url.ToLowerInvariant();
+            return u.Contains("accounts.google.")
+                || u.Contains("accounts.youtube.")
+                || u.Contains("appleid.apple.com")
+                || u.Contains("login.microsoftonline.")
+                || u.Contains("github.com/login/oauth")
+                || u.Contains("discord.com/oauth2")
+                || u.Contains("oauth.vk.")
+                || u.Contains("id.vk.")
+                || u.Contains("oauth.yandex.")
+                || u.Contains("deviantart.com/users/login")
+                || u.Contains("/o/oauth2")
+                || u.Contains("/gsi/");
+        }
+
+        private async void OpenAuthPopupAsync(CoreWebView2NewWindowRequestedEventArgs args, CoreWebView2Deferral def, int pw, int ph)
+        {
+            Form pop = null;
+            WebView2 popView = null;
+            try
+            {
+                bool dark = _cfg != null && _cfg.IsDark;
+                pop = new Form();
+                pop.Text = "Вход — TerraLume";
+                pop.StartPosition = FormStartPosition.CenterParent;
+                pop.Size = new Size(pw, ph);
+                pop.MinimumSize = new Size(380, 480);
+                pop.BackColor = dark ? Color.FromArgb(24, 25, 31) : Color.White;
+                pop.ShowInTaskbar = false;
+                try { if (Icon != null) pop.Icon = Icon; } catch { }
+
+                popView = new WebView2();
+                popView.Dock = DockStyle.Fill;
+                popView.DefaultBackgroundColor = pop.BackColor;
+                pop.Controls.Add(popView);
+
+                pop.FormClosed += delegate
+                {
+                    try { if (popView != null && !popView.IsDisposed) popView.Dispose(); } catch { }
+                };
+
+                pop.Show(this);
+                await popView.EnsureCoreWebView2Async(_env);
+                if (pop.IsDisposed || popView.IsDisposed) return;
+
+                CoreWebView2 pcore = popView.CoreWebView2;
+                pcore.Settings.AreDefaultScriptDialogsEnabled = true;
+                pcore.Settings.IsGeneralAutofillEnabled = true;
+                pcore.Settings.IsPasswordAutosaveEnabled = true;
+                pcore.Profile.PreferredColorScheme = dark
+                    ? CoreWebView2PreferredColorScheme.Dark
+                    : CoreWebView2PreferredColorScheme.Light;
+
+                pcore.DocumentTitleChanged += delegate
+                {
+                    try
+                    {
+                        if (!pop.IsDisposed && !string.IsNullOrEmpty(pcore.DocumentTitle))
+                            pop.Text = pcore.DocumentTitle + " — TerraLume";
+                    }
+                    catch { }
+                };
+                pcore.WindowCloseRequested += delegate
+                {
+                    try { if (!pop.IsDisposed) pop.Close(); } catch { }
+                };
+                pcore.NewWindowRequested += delegate (object s2, CoreWebView2NewWindowRequestedEventArgs a2)
+                {
+                    string u2 = a2.Uri ?? "";
+                    a2.Handled = true;
+                    if (!string.IsNullOrEmpty(u2) && !string.Equals(u2, "about:blank", StringComparison.OrdinalIgnoreCase))
+                        BeginInvoke((Action)(delegate { AddTab(u2, true); }));
+                };
+
+                args.NewWindow = pcore;
+            }
+            catch
+            {
+                try { if (pop != null && !pop.IsDisposed) pop.Close(); } catch { }
+                try
+                {
+                    string fallback = args.Uri ?? "";
+                    if (!string.IsNullOrEmpty(fallback) && !string.Equals(fallback, "about:blank", StringComparison.OrdinalIgnoreCase))
+                        BeginInvoke((Action)(delegate { AddTab(fallback, true); }));
+                }
+                catch { }
+            }
+            finally
+            {
+                try { def.Complete(); } catch { }
             }
         }
 
@@ -4545,6 +5325,8 @@ namespace TerraLume
             _loadBarFill.Width = t.Loading ? Math.Max(40, _loadBarBg.Width / 3) : 0;
             UpdateAddressBar(t, true);
             UpdateNavButtons(t);
+            UpdateAdBlockBtn();
+            if (_passwordsBtn != null) _passwordsBtn.Invalidate();
         }
 
         private void CloseTab(int index)
@@ -5255,6 +6037,38 @@ namespace TerraLume
                 object actObj;
                 string action = msg.TryGetValue("action", out actObj) ? Convert.ToString(actObj) : "";
 
+                if (action == "tl_save_password")
+                {
+                    object oSite, oLogin, oPass;
+                    string site = msg.TryGetValue("site", out oSite) ? (Convert.ToString(oSite) ?? "") : "";
+                    string lg = msg.TryGetValue("login", out oLogin) ? (Convert.ToString(oLogin) ?? "") : "";
+                    string pw = msg.TryGetValue("pass", out oPass) ? (Convert.ToString(oPass) ?? "") : "";
+                    if (!string.IsNullOrEmpty(site) && !string.IsNullOrEmpty(pw))
+                    {
+                        PasswordStore.AddOrUpdate(site, lg, pw);
+                        BeginInvoke((Action)(delegate
+                        {
+                            if (_closing || IsDisposed) return;
+                            if (_passwordsBtn != null) _passwordsBtn.Invalidate();
+                        }));
+                    }
+                    return;
+                }
+
+                if (action == "tl_ad_hidden")
+                {
+                    if (!_cfg.AdBlockEnabled) return;
+                    object oCnt;
+                    int n = 1;
+                    if (msg.TryGetValue("count", out oCnt) && oCnt != null)
+                        try { n = Math.Max(1, Math.Min(100, Convert.ToInt32(oCnt))); } catch { n = 1; }
+                    sourceTab.BlockedAds += n;
+                    System.Threading.Interlocked.Add(ref _totalBlockedAds, n);
+                    if (sourceTab == CurrentTab())
+                        BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) UpdateAdBlockBtn(); }));
+                    return;
+                }
+
                 if (action == "remove_recent")
                 {
                     if (!sourceTab.LogicalUrl.Equals(NewTabUrl, StringComparison.OrdinalIgnoreCase))
@@ -5522,6 +6336,15 @@ namespace TerraLume
                         {
                             byte[] jpgBytes = Convert.FromBase64String(data.Substring(data.IndexOf(',') + 1));
                             File.WriteAllBytes(outPath, jpgBytes);
+                            DownloadsStore.RecordCompleted(outPath, "");
+                            BeginInvoke((Action)(delegate
+                            {
+                                if (_closing || IsDisposed) return;
+                                _downloadsDot = true;
+                                TriggerDownloadFly(outPath);
+                                if (_downloadsBtn != null) _downloadsBtn.Invalidate();
+                                if (_downloadsPopover != null && _downloadsPopover.Visible) _downloadsPopover.RefreshData();
+                            }));
                             if (sourceTab != null && sourceTab.Ready && !sourceTab.View.IsDisposed)
                                 sourceTab.View.CoreWebView2.ExecuteScriptAsync("if(window.tlJpgSaved)window.tlJpgSaved(true);");
                         }
@@ -5742,6 +6565,32 @@ namespace TerraLume
                         {
                             _cfg.LiveWallpaper = lw;
                             _cfg.HomeBgStyle = "live";
+                        }
+                    }
+                    else if (key == "cursor_wallpaper")
+                    {
+                        string cw = Convert.ToString(valObj).ToLowerInvariant();
+                        if (cw == "off" || cw == "")
+                        {
+                            if (_cfg.HomeBgStyle == "cursor") _cfg.HomeBgStyle = "glow";
+                        }
+                        else if (AppSettings.IsAllowed(cw, AppSettings.AllowedCursorWallpapers))
+                        {
+                            _cfg.CursorWallpaper = cw;
+                            _cfg.HomeBgStyle = "cursor";
+                        }
+                    }
+                    else if (key == "season_wallpaper")
+                    {
+                        string sw = Convert.ToString(valObj).ToLowerInvariant();
+                        if (sw == "off" || sw == "")
+                        {
+                            if (_cfg.HomeBgStyle == "season") _cfg.HomeBgStyle = "glow";
+                        }
+                        else if (SeasonWallpapers.IsValid(sw))
+                        {
+                            _cfg.SeasonWallpaper = sw;
+                            _cfg.HomeBgStyle = "season";
                         }
                     }
                     else if (key == "wallpaper_dim")
@@ -6038,8 +6887,13 @@ namespace TerraLume
                 // Быстрый путь: нативный GDI+ (PNG/JPG/BMP/GIF)
                 if (SaveBytesAsJpgGdi(rawBytes, outPath))
                 {
+                    DownloadsStore.RecordCompleted(outPath, url);
                     BeginInvoke((Action)(delegate
                     {
+                        _downloadsDot = true;
+                        TriggerDownloadFly(outPath);
+                        if (_downloadsBtn != null) _downloadsBtn.Invalidate();
+                        if (_downloadsPopover != null && _downloadsPopover.Visible) _downloadsPopover.RefreshData();
                         if (tab != null && tab.Ready && !tab.View.IsDisposed)
                             tab.View.CoreWebView2.ExecuteScriptAsync("if(window.tlJpgSaved)window.tlJpgSaved(true);");
                     }));
@@ -6241,7 +7095,112 @@ namespace TerraLume
             if (_cfg.MatchesBind("forward", keyData)) { GoForwardTab(CurrentTab()); return true; }
             if (_cfg.MatchesBind("next_tab", keyData) && _tabs.Count > 1) { SelectTab((_tabStrip.SelectedIndex + 1) % _tabs.Count); return true; }
             if (_cfg.MatchesBind("prev_tab", keyData) && _tabs.Count > 1) { SelectTab((_tabStrip.SelectedIndex - 1 + _tabs.Count) % _tabs.Count); return true; }
+            if (keyData == (Keys.Control | Keys.Oemplus) || keyData == (Keys.Control | Keys.Shift | Keys.Oemplus) || keyData == (Keys.Control | Keys.Add)) { AdjustActiveZoom(1); return true; }
+            if (keyData == (Keys.Control | Keys.OemMinus) || keyData == (Keys.Control | Keys.Shift | Keys.OemMinus) || keyData == (Keys.Control | Keys.Subtract)) { AdjustActiveZoom(-1); return true; }
+            if (keyData == (Keys.Control | Keys.D0) || keyData == (Keys.Control | Keys.NumPad0)) { SetActiveZoom(100); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        private WebView2 GetActiveZoomView()
+        {
+            if (_showingHome)
+                return (_homeReady && _homeView != null && !_homeView.IsDisposed) ? _homeView : null;
+            BrowserTab ct = CurrentTab();
+            return (ct != null && ct.Ready && ct.View != null && !ct.View.IsDisposed) ? ct.View : null;
+        }
+
+        private void AdjustActiveZoom(int dir)
+        {
+            WebView2 v = GetActiveZoomView();
+            if (v == null) return;
+            int curPct = 100;
+            try { curPct = (int)Math.Round(v.ZoomFactor * 100.0); } catch { }
+            int targetPct = curPct;
+            if (dir > 0)
+            {
+                targetPct = ZoomSteps[ZoomSteps.Length - 1];
+                for (int i = 0; i < ZoomSteps.Length; i++)
+                {
+                    if (ZoomSteps[i] > curPct + 1) { targetPct = ZoomSteps[i]; break; }
+                }
+            }
+            else if (dir < 0)
+            {
+                targetPct = ZoomSteps[0];
+                for (int i = ZoomSteps.Length - 1; i >= 0; i--)
+                {
+                    if (ZoomSteps[i] < curPct - 1) { targetPct = ZoomSteps[i]; break; }
+                }
+            }
+            SetActiveZoom(targetPct);
+        }
+
+        private void SetActiveZoom(int pct)
+        {
+            WebView2 v = GetActiveZoomView();
+            if (v == null) return;
+            int clamped = Math.Max(ZoomSteps[0], Math.Min(ZoomSteps[ZoomSteps.Length - 1], pct));
+            try { v.ZoomFactor = clamped / 100.0; } catch { return; }
+            ShowZoomPopup(clamped);
+        }
+
+        private void ShowZoomPopup(int pct)
+        {
+            try
+            {
+                bool dark = _cfg != null && _cfg.IsDark;
+                if (_zoomPopup == null || _zoomPopup.IsDisposed)
+                {
+                    _zoomPopup = new Form();
+                    _zoomPopup.FormBorderStyle = FormBorderStyle.None;
+                    _zoomPopup.ShowInTaskbar = false;
+                    _zoomPopup.StartPosition = FormStartPosition.Manual;
+                    _zoomPopup.TopMost = true;
+                    _zoomPopup.Size = new Size(78, 32);
+                    _zoomPopupLbl = new Label();
+                    _zoomPopupLbl.Dock = DockStyle.Fill;
+                    _zoomPopupLbl.TextAlign = ContentAlignment.MiddleCenter;
+                    _zoomPopupLbl.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+                    _zoomPopup.Controls.Add(_zoomPopupLbl);
+                    _zoomPopup.Paint += delegate (object s, PaintEventArgs pe)
+                    {
+                        using (Pen pen = new Pen(dark ? Color.FromArgb(72, 76, 86) : Color.FromArgb(208, 214, 224), 1))
+                            pe.Graphics.DrawRectangle(pen, 0, 0, _zoomPopup.Width - 1, _zoomPopup.Height - 1);
+                    };
+                    _zoomPopupTimer = new System.Windows.Forms.Timer();
+                    _zoomPopupTimer.Interval = 1100;
+                    _zoomPopupTimer.Tick += delegate
+                    {
+                        _zoomPopupTimer.Stop();
+                        if (_zoomPopup != null && !_zoomPopup.IsDisposed) _zoomPopup.Hide();
+                    };
+                    using (GraphicsPath gp = new GraphicsPath())
+                    {
+                        int r = 10, d = r * 2;
+                        gp.AddArc(0, 0, d, d, 180, 90);
+                        gp.AddArc(_zoomPopup.Width - d, 0, d, d, 270, 90);
+                        gp.AddArc(_zoomPopup.Width - d, _zoomPopup.Height - d, d, d, 0, 90);
+                        gp.AddArc(0, _zoomPopup.Height - d, d, d, 90, 90);
+                        gp.CloseFigure();
+                        _zoomPopup.Region = new Region(gp);
+                    }
+                }
+                _zoomPopup.BackColor = dark ? Color.FromArgb(36, 38, 44) : Color.White;
+                _zoomPopupLbl.BackColor = _zoomPopup.BackColor;
+                _zoomPopupLbl.ForeColor = dark ? Color.FromArgb(240, 242, 246) : Color.FromArgb(24, 28, 36);
+                _zoomPopupLbl.Text = pct + "%";
+                Point hostScreen = _contentHost.PointToScreen(new Point(_contentHost.Width - _zoomPopup.Width - 18, 14));
+                _zoomPopup.Location = hostScreen;
+                if (!_zoomPopup.Visible)
+                {
+                    if (!_zoomPopup.IsHandleCreated) _zoomPopup.CreateControl();
+                    SetWindowPos(_zoomPopup.Handle, new IntPtr(-1), hostScreen.X, hostScreen.Y, _zoomPopup.Width, _zoomPopup.Height, 0x0010 | 0x0040);
+                }
+                _zoomPopup.Invalidate();
+                _zoomPopupTimer.Stop();
+                _zoomPopupTimer.Start();
+            }
+            catch { }
         }
     }
 

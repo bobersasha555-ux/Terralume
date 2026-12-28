@@ -14,6 +14,7 @@ namespace TerraLume
         public string ToUser;
         public string Body;
         public long TsMs;
+        public bool IsRead;
     }
 
     internal sealed class OnlineUser
@@ -21,6 +22,17 @@ namespace TerraLume
         public string Username;
         public string DisplayName;
         public string AvatarUrl = "";
+        public long LastSeenMs;
+        public string TypingTo = "";
+        public long TypingAtMs;
+    }
+
+    internal sealed class LinkPreviewInfo
+    {
+        public string Url = "";
+        public string Domain = "";
+        public string Title = "";
+        public string Description = "";
     }
 
     internal static class ChatBackend
@@ -28,13 +40,15 @@ namespace TerraLume
         public const string SupabaseUrl = "https://qnpxpphqsrwooamplswu.supabase.co";
         public const string PublishableKey = "sb_publishable_Elg7ODH8U9FePFpxoptfKQ_W7DAnECo";
         private static bool _avatarColAvailable = true;
+        private static bool _typingColsAvailable = true;
+        private static bool _readColAvailable = true;
 
         static ChatBackend()
         {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
         }
 
-        private static bool IsMissingAvatarColError(WebException wex)
+        private static bool IsMissingColError(WebException wex, string colName)
         {
             try
             {
@@ -44,10 +58,24 @@ namespace TerraLume
                 using (StreamReader sr = new StreamReader(hr.GetResponseStream(), Encoding.UTF8))
                 {
                     string body = sr.ReadToEnd();
-                    return body != null && body.IndexOf("avatar_url", StringComparison.OrdinalIgnoreCase) >= 0;
+                    return body != null && body.IndexOf(colName, StringComparison.OrdinalIgnoreCase) >= 0;
                 }
             }
             catch { return false; }
+        }
+
+        private static bool IsMissingAvatarColError(WebException wex)
+        {
+            return IsMissingColError(wex, "avatar_url");
+        }
+
+        private static long ParseIsoMs(object val)
+        {
+            if (val == null) return 0;
+            DateTime dt;
+            if (DateTime.TryParse(Convert.ToString(val), null, System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out dt))
+                return ToUnixMs(dt);
+            return 0;
         }
 
         private static HttpWebRequest CreateReq(string pathAndQuery, string method)
@@ -168,10 +196,79 @@ namespace TerraLume
             return GetUsersInfo(usernames, out avMap);
         }
 
+        public static void SetTyping(string fromUser, string toUser)
+        {
+            if (!_typingColsAvailable) return;
+            string me = AuthService.NormalizeUsername(fromUser);
+            if (!AuthService.IsValidUsername(me)) return;
+            string peer = AuthService.NormalizeUsername(toUser ?? "");
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> body = new Dictionary<string, object>();
+                body["typing_to"] = peer;
+                body["typing_at"] = string.IsNullOrEmpty(peer) ? (object)null : DateTime.UtcNow.ToString("o");
+                body["last_seen_at"] = DateTime.UtcNow.ToString("o");
+                byte[] bytes = Encoding.UTF8.GetBytes(js.Serialize(body));
+
+                HttpWebRequest req = CreateReq("/rest/v1/tl_users?username=eq." + Uri.EscapeDataString(me), "PATCH");
+                req.ContentType = "application/json";
+                req.Headers.Add("Prefer", "return=minimal");
+                req.ContentLength = bytes.Length;
+                using (Stream st = req.GetRequestStream())
+                    st.Write(bytes, 0, bytes.Length);
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
+            }
+            catch (WebException wex)
+            {
+                if (IsMissingColError(wex, "typing_to") || IsMissingColError(wex, "typing_at"))
+                    _typingColsAvailable = false;
+            }
+            catch { }
+        }
+
+        public static void MarkRead(string myUser, string peerUser)
+        {
+            if (!_readColAvailable) return;
+            string me = AuthService.NormalizeUsername(myUser);
+            string peer = AuthService.NormalizeUsername(peerUser);
+            if (!AuthService.IsValidUsername(me) || !AuthService.IsValidUsername(peer)) return;
+            try
+            {
+                JavaScriptSerializer js = new JavaScriptSerializer();
+                Dictionary<string, object> body = new Dictionary<string, object>();
+                body["read_at"] = DateTime.UtcNow.ToString("o");
+                byte[] bytes = Encoding.UTF8.GetBytes(js.Serialize(body));
+                string path = "/rest/v1/tl_messages?from_user=eq." + Uri.EscapeDataString(peer)
+                    + "&to_user=eq." + Uri.EscapeDataString(me)
+                    + "&read_at=is.null";
+                HttpWebRequest req = CreateReq(path, "PATCH");
+                req.ContentType = "application/json";
+                req.Headers.Add("Prefer", "return=minimal");
+                req.ContentLength = bytes.Length;
+                using (Stream st = req.GetRequestStream())
+                    st.Write(bytes, 0, bytes.Length);
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse()) { }
+            }
+            catch (WebException wex)
+            {
+                if (IsMissingColError(wex, "read_at"))
+                    _readColAvailable = false;
+            }
+            catch { }
+        }
+
         public static Dictionary<string, string> GetUsersInfo(List<string> usernames, out Dictionary<string, string> avatarsMap)
+        {
+            Dictionary<string, object> presMap;
+            return GetUsersFull(usernames, out avatarsMap, out presMap);
+        }
+
+        public static Dictionary<string, string> GetUsersFull(List<string> usernames, out Dictionary<string, string> avatarsMap, out Dictionary<string, object> presenceMap)
         {
             Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             avatarsMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            presenceMap = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
             if (usernames == null || usernames.Count == 0) return map;
             StringBuilder inList = new StringBuilder();
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -184,12 +281,15 @@ namespace TerraLume
             }
             if (inList.Length == 0) return map;
 
-            for (int attempt = 0; attempt < 2; attempt++)
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                bool wantAv = (_avatarColAvailable && attempt == 0);
+                bool wantAv = _avatarColAvailable;
+                bool wantTy = _typingColsAvailable;
+                string sel = "username,display_name,last_seen_at";
+                if (wantAv) sel += ",avatar_url";
+                if (wantTy) sel += ",typing_to,typing_at";
                 try
                 {
-                    string sel = wantAv ? "username,display_name,avatar_url" : "username,display_name";
                     string path = "/rest/v1/tl_users?username=in.(" + Uri.EscapeDataString(inList.ToString()) + ")&select=" + sel;
                     HttpWebRequest req = CreateReq(path, "GET");
                     string json;
@@ -203,14 +303,22 @@ namespace TerraLume
                     {
                         Dictionary<string, object> d = arr[i] as Dictionary<string, object>;
                         if (d == null) continue;
-                        object ou, od, oa;
+                        object ou, od, oa, ols, ott, ota;
                         string uname = d.TryGetValue("username", out ou) ? Convert.ToString(ou) : "";
                         string dname = d.TryGetValue("display_name", out od) ? (Convert.ToString(od) ?? "").Trim() : "";
                         string av = (wantAv && d.TryGetValue("avatar_url", out oa) && oa != null) ? Convert.ToString(oa) : "";
+                        long lastSeen = d.TryGetValue("last_seen_at", out ols) ? ParseIsoMs(ols) : 0;
+                        string typTo = (wantTy && d.TryGetValue("typing_to", out ott) && ott != null) ? Convert.ToString(ott) : "";
+                        long typAt = (wantTy && d.TryGetValue("typing_at", out ota)) ? ParseIsoMs(ota) : 0;
                         if (!string.IsNullOrEmpty(uname))
                         {
                             map[uname] = string.IsNullOrEmpty(dname) ? uname : dname;
                             if (!string.IsNullOrEmpty(av)) avatarsMap[uname] = av;
+                            Dictionary<string, object> pd = new Dictionary<string, object>();
+                            pd["lastSeenMs"] = lastSeen;
+                            pd["typingTo"] = typTo ?? "";
+                            pd["typingAtMs"] = typAt;
+                            presenceMap[uname] = pd;
                         }
                     }
                     return map;
@@ -218,6 +326,7 @@ namespace TerraLume
                 catch (WebException wex)
                 {
                     if (wantAv && IsMissingAvatarColError(wex)) { _avatarColAvailable = false; continue; }
+                    if (wantTy && (IsMissingColError(wex, "typing_to") || IsMissingColError(wex, "typing_at"))) { _typingColsAvailable = false; continue; }
                     break;
                 }
                 catch { break; }
@@ -296,7 +405,14 @@ namespace TerraLume
                 error = "Пустое сообщение.";
                 return null;
             }
-            if (text.Length > 2000) text = text.Substring(0, 2000);
+            bool isRichPayload = text.StartsWith("::TL_IMG::", StringComparison.Ordinal)
+                || text.StartsWith("::TL_FILE::", StringComparison.Ordinal);
+            if (!isRichPayload && text.Length > 2000) text = text.Substring(0, 2000);
+            if (isRichPayload && text.Length > 680000)
+            {
+                error = "Файл слишком большой для отправки в чат.";
+                return null;
+            }
 
             OnlineUser recipient = GetUser(to);
             if (recipient == null)
@@ -329,6 +445,24 @@ namespace TerraLume
                 List<OnlineMessage> parsed = ParseMessages(json);
                 if (parsed.Count > 0) return parsed[0];
                 return new OnlineMessage { FromUser = from, ToUser = to, Body = text, TsMs = ToUnixMs(DateTime.UtcNow) };
+            }
+            catch (WebException wex)
+            {
+                string respBody = "";
+                try
+                {
+                    if (wex.Response != null)
+                        using (StreamReader sr = new StreamReader(wex.Response.GetResponseStream(), Encoding.UTF8))
+                            respBody = sr.ReadToEnd();
+                }
+                catch { }
+                if (respBody.IndexOf("tl_messages_body_check", StringComparison.OrdinalIgnoreCase) >= 0 || respBody.IndexOf("23514", StringComparison.OrdinalIgnoreCase) >= 0)
+                    error = "База чата ограничивает длину сообщения (2000 симв.). Обновите CHECK-ограничение в Supabase SQL Editor.";
+                else if (!string.IsNullOrEmpty(respBody))
+                    error = "Ошибка сервера: " + respBody;
+                else
+                    error = wex.Message;
+                return null;
             }
             catch (Exception ex)
             {
@@ -371,7 +505,7 @@ namespace TerraLume
             {
                 Dictionary<string, object> d = arr[i] as Dictionary<string, object>;
                 if (d == null) continue;
-                object oi, of, ot, ob, oc;
+                object oi, of, ot, ob, oc, ora;
                 long id = 0;
                 if (d.TryGetValue("id", out oi) && oi != null)
                     try { id = Convert.ToInt64(oi); } catch { }
@@ -385,6 +519,9 @@ namespace TerraLume
                     if (DateTime.TryParse(Convert.ToString(oc), null, System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out dt))
                         tsMs = ToUnixMs(dt);
                 }
+                bool isRead = false;
+                if (d.TryGetValue("read_at", out ora) && ora != null && !string.IsNullOrEmpty(Convert.ToString(ora)))
+                    isRead = true;
                 if (string.IsNullOrEmpty(from) || string.IsNullOrEmpty(to)) continue;
                 list.Add(new OnlineMessage
                 {
@@ -392,10 +529,97 @@ namespace TerraLume
                     FromUser = from,
                     ToUser = to,
                     Body = body,
-                    TsMs = tsMs
+                    TsMs = tsMs,
+                    IsRead = isRead
                 });
             }
             return list;
+        }
+
+        private static readonly object _lpLock = new object();
+        private static readonly Dictionary<string, LinkPreviewInfo> _lpCache = new Dictionary<string, LinkPreviewInfo>(StringComparer.OrdinalIgnoreCase);
+
+        public static LinkPreviewInfo FetchLinkPreview(string rawUrl)
+        {
+            if (string.IsNullOrEmpty(rawUrl)) return null;
+            Uri uri;
+            if (!Uri.TryCreate(rawUrl.Trim(), UriKind.Absolute, out uri)) return null;
+            if (uri.Scheme != "http" && uri.Scheme != "https") return null;
+            string host = (uri.Host ?? "").ToLowerInvariant();
+            if (string.IsNullOrEmpty(host) || host == "localhost" || host == "127.0.0.1" || host.StartsWith("192.168.") || host.StartsWith("10."))
+                return null;
+            string key = uri.AbsoluteUri;
+            lock (_lpLock)
+            {
+                LinkPreviewInfo cached;
+                if (_lpCache.TryGetValue(key, out cached)) return cached;
+            }
+            string domain = host.StartsWith("www.") ? host.Substring(4) : host;
+            LinkPreviewInfo info = new LinkPreviewInfo { Url = key, Domain = domain, Title = domain, Description = "" };
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(key);
+                req.Method = "GET";
+                req.Proxy = null;
+                req.Timeout = 3500;
+                req.ReadWriteTimeout = 3500;
+                req.AllowAutoRedirect = true;
+                req.MaximumAutomaticRedirections = 3;
+                req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36";
+                req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    string ct = (resp.ContentType ?? "").ToLowerInvariant();
+                    if (ct.Contains("text/html") || ct.Contains("application/xhtml"))
+                    {
+                        using (Stream st = resp.GetResponseStream())
+                        {
+                            byte[] buf = new byte[48 * 1024];
+                            int total = 0, r;
+                            while (total < buf.Length && (r = st.Read(buf, total, buf.Length - total)) > 0)
+                                total += r;
+                            string html = Encoding.UTF8.GetString(buf, 0, total);
+                            string ogT = ExtractMetaContent(html, "og:title");
+                            if (string.IsNullOrEmpty(ogT))
+                            {
+                                System.Text.RegularExpressions.Match mt = System.Text.RegularExpressions.Regex.Match(html, @"<title[^>]*>(.*?)</title>", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Singleline);
+                                if (mt.Success) ogT = mt.Groups[1].Value;
+                            }
+                            string ogD = ExtractMetaContent(html, "og:description");
+                            if (string.IsNullOrEmpty(ogD)) ogD = ExtractMetaContent(html, "description");
+                            ogT = CleanHtmlText(ogT);
+                            ogD = CleanHtmlText(ogD);
+                            if (!string.IsNullOrEmpty(ogT)) info.Title = ogT.Length > 84 ? ogT.Substring(0, 84) + "…" : ogT;
+                            if (!string.IsNullOrEmpty(ogD)) info.Description = ogD.Length > 130 ? ogD.Substring(0, 130) + "…" : ogD;
+                        }
+                    }
+                }
+            }
+            catch { }
+            lock (_lpLock)
+            {
+                if (_lpCache.Count > 120) _lpCache.Clear();
+                _lpCache[key] = info;
+            }
+            return info;
+        }
+
+        private static string ExtractMetaContent(string html, string name)
+        {
+            if (string.IsNullOrEmpty(html)) return "";
+            string pat1 = "<meta[^>]+(?:property|name)=[\"']" + System.Text.RegularExpressions.Regex.Escape(name) + "[\"'][^>]+content=[\"']([^\"']+)[\"']";
+            string pat2 = "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"']" + System.Text.RegularExpressions.Regex.Escape(name) + "[\"']";
+            System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(html, pat1, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (!m.Success) m = System.Text.RegularExpressions.Regex.Match(html, pat2, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value : "";
+        }
+
+        private static string CleanHtmlText(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            s = System.Net.WebUtility.HtmlDecode(s);
+            s = System.Text.RegularExpressions.Regex.Replace(s, @"\s+", " ").Trim();
+            return s;
         }
 
         private static long ToUnixMs(DateTime utc)

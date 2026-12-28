@@ -2615,6 +2615,7 @@ namespace TerraLume
             SyncWindowHeight();
             bool dark = _cfg != null && _cfg.IsDark;
             string accent = (_cfg != null && !string.IsNullOrEmpty(_cfg.Accent)) ? _cfg.Accent : "#0F766E";
+            string accent2 = (_cfg != null && !string.IsNullOrEmpty(_cfg.EffectiveAccent2)) ? _cfg.EffectiveAccent2 : accent;
             string bg = dark ? "#202124" : "#FFFFFF";
             string card = dark ? "#2B2D31" : "#F3F4F6";
             string border = dark ? "#3E4147" : "#E2E8F0";

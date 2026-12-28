@@ -23,8 +23,10 @@ namespace TerraLume
         public bool SearchCellMode = false;         // false = вкладки (Все/Картинки/Видео/Покупки), true = 4 ячейки
 
         // Фон и обои
-        public string HomeBgStyle = "glow";         // "glow"|"aurora"|"sunset"|"mesh"|"dots"|"grid"|"waves"|"solid"|"live"|"image"
-        public string LiveWallpaper = "stars";      // "stars"|"nebula"|"rain"|"particles"|"matrix"|"sakura"|"aurora_live"|"ocean_live"
+        public string HomeBgStyle = "glow";         // "glow"|...|"live"|"cursor"|"image"
+        public string LiveWallpaper = "stars";
+        public string CursorWallpaper = "cur_spotlight";
+        public string SeasonWallpaper = "s_win_lv_01";
         public int WallpaperDim = 45;               // 0..85
         public int WallpaperBlur = 0;               // 0..20
         public string WallpaperFit = "cover";       // "cover" | "contain" | "tile"
@@ -67,6 +69,7 @@ namespace TerraLume
         public bool ShowPinnedBar = true;
         public bool ShowAiRail = true;
         public bool AutoStartBackground = true;
+        public bool AdBlockEnabled = true;
         public string HomeCustomCss = "";
         public Dictionary<string, string> Keybinds = CreateDefaultKeybinds();
 
@@ -222,20 +225,34 @@ namespace TerraLume
 
         public static readonly string[] AllowedFonts = new string[]
         {
-            "Segoe UI", "Bahnschrift", "Georgia", "Consolas", "Trebuchet MS", "Verdana", "Calibri"
+            "Segoe UI", "Bahnschrift", "Georgia", "Consolas", "Trebuchet MS",
+            "Verdana", "Calibri", "Arial", "Tahoma", "Times New Roman",
+            "Courier New", "Cambria", "Impact", "Palatino Linotype", "Comic Sans MS",
+            "Candara", "Corbel", "Constantia", "Franklin Gothic Medium", "Segoe Print"
         };
         public static readonly string[] AllowedBgStyles = new string[]
         {
             "glow", "aurora", "sunset", "mesh", "dots", "grid", "waves", "solid",
             "spotlight", "horizon", "diagonal", "rings", "blueprint", "stripes",
             "hex", "cosmos", "emerald", "crimson", "ocean", "paper",
-            "live", "image"
+            "live", "cursor", "season", "image"
         };
         public static readonly string[] AllowedLiveWallpapers = new string[]
         {
             "stars", "nebula", "rain", "particles", "matrix", "sakura", "aurora_live", "ocean_live",
             "snow", "fireflies", "bubbles", "meteors", "bokeh", "hex_live", "tunnel", "confetti",
             "ember", "radar", "net_grid", "equalizer"
+        };
+        public static readonly string[] AllowedCursorWallpapers = new string[]
+        {
+            "cur_spotlight", "cur_repel", "cur_attract", "cur_trail", "cur_ripples",
+            "cur_constellation", "cur_parallax", "cur_tiltgrid", "cur_sparks", "cur_bubbles",
+            "cur_gravity", "cur_lens", "cur_compass", "cur_wave", "cur_glowgrid",
+            "cur_petals", "cur_vortex", "cur_aurora", "cur_crosshair", "cur_prism"
+        };
+        public static readonly string[] AllowedSeasonWallpapers = new string[]
+        {
+            "season_winter", "season_spring", "season_summer", "season_autumn"
         };
 
         public static bool DetectSystemDark()
@@ -374,6 +391,16 @@ namespace TerraLume
                 string lw = Convert.ToString(v).ToLowerInvariant();
                 if (IsAllowed(lw, AllowedLiveWallpapers)) LiveWallpaper = lw;
             }
+            if (dict.TryGetValue("cursor_wallpaper", out v) && v != null)
+            {
+                string cw = Convert.ToString(v).ToLowerInvariant();
+                if (IsAllowed(cw, AllowedCursorWallpapers)) CursorWallpaper = cw;
+            }
+            if (dict.TryGetValue("season_wallpaper", out v) && v != null)
+            {
+                string sw = Convert.ToString(v).ToLowerInvariant();
+                if (SeasonWallpapers.IsValid(sw)) SeasonWallpaper = sw;
+            }
             if (dict.TryGetValue("wallpaper_dim", out v) && v != null) WallpaperDim = ClampInt(v, 0, 85, 45);
             if (dict.TryGetValue("wallpaper_blur", out v) && v != null) WallpaperBlur = ClampInt(v, 0, 20, 0);
             if (dict.TryGetValue("wallpaper_fit", out v) && v != null)
@@ -456,6 +483,7 @@ namespace TerraLume
             if (dict.TryGetValue("show_pinned_bar", out v) && v != null) ShowPinnedBar = Convert.ToBoolean(v);
             if (dict.TryGetValue("show_ai_rail", out v) && v != null) ShowAiRail = Convert.ToBoolean(v);
             if (dict.TryGetValue("autostart_bg", out v) && v != null) AutoStartBackground = Convert.ToBoolean(v);
+            if (dict.TryGetValue("adblock_enabled", out v) && v != null) AdBlockEnabled = Convert.ToBoolean(v);
             if (dict.TryGetValue("home_custom_css", out v)) HomeCustomCss = ClampStr(v, 2000);
             Dictionary<string, object> kbDict = null;
             if (dict.TryGetValue("keybinds", out v)) kbDict = v as Dictionary<string, object>;
@@ -504,6 +532,8 @@ namespace TerraLume
             dict["show_tab_favicons"] = ShowTabFavicons;
             dict["home_bg_style"] = HomeBgStyle;
             dict["live_wallpaper"] = LiveWallpaper;
+            dict["cursor_wallpaper"] = CursorWallpaper;
+            dict["season_wallpaper"] = SeasonWallpaper;
             dict["wallpaper_dim"] = WallpaperDim;
             dict["wallpaper_blur"] = WallpaperBlur;
             dict["wallpaper_fit"] = WallpaperFit;
@@ -536,6 +566,7 @@ namespace TerraLume
             dict["show_pinned_bar"] = ShowPinnedBar;
             dict["show_ai_rail"] = ShowAiRail;
             dict["autostart_bg"] = AutoStartBackground;
+            dict["adblock_enabled"] = AdBlockEnabled;
             dict["home_custom_css"] = HomeCustomCss ?? "";
             if (Keybinds == null) Keybinds = CreateDefaultKeybinds();
             Dictionary<string, object> kbOut = new Dictionary<string, object>();
@@ -610,7 +641,7 @@ namespace TerraLume
                 Theme = "system"; Accent = "#0F766E"; Accent2 = ""; CustomBgHex = "";
                 AddressRadius = 18; UiDensity = "normal";
                 HomeBgStyle = "glow";
-            LiveWallpaper = "stars"; WallpaperDim = 45; WallpaperBlur = 0; WallpaperFit = "cover";
+            LiveWallpaper = "stars"; CursorWallpaper = "cur_spotlight"; SeasonWallpaper = "s_win_lv_01"; WallpaperDim = 45; WallpaperBlur = 0; WallpaperFit = "cover";
                 HomeBgAnimate = true; HomeVignette = false;
                 GlassCards = true; HomeCardOpacity = 100; ShadowDepth = "soft"; EnableAnimations = true;
                 FontFamily = "Segoe UI"; FontScale = 100;
@@ -658,6 +689,8 @@ namespace TerraLume
             SearchCellMode = false;
             HomeBgStyle = "glow";
             LiveWallpaper = "stars";
+            CursorWallpaper = "cur_spotlight";
+            SeasonWallpaper = "s_win_lv_01";
             WallpaperDim = 45;
             WallpaperBlur = 0;
             WallpaperFit = "cover";

@@ -51,15 +51,16 @@ $outApp = Join-Path $relDir "TerraLume.exe"
 & $csc /nologo /codepage:65001 /target:winexe /optimize+ /platform:x64 `
     /win32icon:"$ico" `
     /out:"$outApp" `
-    /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll `
+    /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Web.Extensions.dll /r:System.Security.dll `
     /r:"$lib\Microsoft.Web.WebView2.Core.dll" /r:"$lib\Microsoft.Web.WebView2.WinForms.dll" `
     /resource:"$lib\Microsoft.Web.WebView2.Core.dll,Microsoft.Web.WebView2.Core.dll" `
     /resource:"$lib\Microsoft.Web.WebView2.WinForms.dll,Microsoft.Web.WebView2.WinForms.dll" `
     /resource:"$lib\WebView2Loader.dll,WebView2Loader.dll" `
+    /resource:"$src\assets\cat_easter.jpg,cat_easter.jpg" `
     (Join-Path $src "Program.cs") (Join-Path $src "AppSettings.cs") (Join-Path $src "AuthService.cs") `
     (Join-Path $src "FaviconResolver.cs") (Join-Path $src "Suggestions.cs") (Join-Path $src "PinnedBar.cs") `
     (Join-Path $src "SearchEngine.cs") (Join-Path $src "TabStrip.cs") (Join-Path $src "AiSidebar.cs") `
-    (Join-Path $src "VpnProxy.cs") (Join-Path $src "AutoUpdater.cs") (Join-Path $src "ChatBackend.cs") `
+    (Join-Path $src "VpnProxy.cs") (Join-Path $src "AdBlocker.cs") (Join-Path $src "BrowserTools.cs") (Join-Path $src "SeasonWallpapers.cs") (Join-Path $src "AutoUpdater.cs") (Join-Path $src "ChatBackend.cs") `
     (Join-Path $src "MainForm.cs")
 if ($LASTEXITCODE -ne 0) { throw "TerraLume.exe build failed" }
 
