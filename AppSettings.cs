@@ -70,6 +70,11 @@ namespace TerraLume
         public bool ShowAiRail = true;
         public bool AutoStartBackground = true;
         public bool AdBlockEnabled = true;
+        public bool AntivirusEnabled = true;
+        public bool AntivirusSound = true;
+        public bool BgMusicEnabled = false;
+        public string BgMusicTrack = "aurora";
+        public int BgMusicVolume = 40;
         public string HomeCustomCss = "";
         public Dictionary<string, string> Keybinds = CreateDefaultKeybinds();
 
@@ -484,6 +489,20 @@ namespace TerraLume
             if (dict.TryGetValue("show_ai_rail", out v) && v != null) ShowAiRail = Convert.ToBoolean(v);
             if (dict.TryGetValue("autostart_bg", out v) && v != null) AutoStartBackground = Convert.ToBoolean(v);
             if (dict.TryGetValue("adblock_enabled", out v) && v != null) AdBlockEnabled = Convert.ToBoolean(v);
+            if (dict.TryGetValue("antivirus_enabled", out v) && v != null) AntivirusEnabled = Convert.ToBoolean(v);
+            if (dict.TryGetValue("antivirus_sound", out v) && v != null) AntivirusSound = Convert.ToBoolean(v);
+            if (dict.TryGetValue("bg_music_enabled", out v) && v != null) BgMusicEnabled = Convert.ToBoolean(v);
+            if (dict.TryGetValue("bg_music_track", out v) && v != null)
+            {
+                string mt = Convert.ToString(v).ToLowerInvariant();
+                if (BgMusicCatalog.IsValid(mt)) BgMusicTrack = mt;
+            }
+            if (dict.TryGetValue("bg_music_volume", out v) && v != null)
+            {
+                int mv = Convert.ToInt32(v);
+                if (mv < 0) mv = 0; if (mv > 100) mv = 100;
+                BgMusicVolume = mv;
+            }
             if (dict.TryGetValue("home_custom_css", out v)) HomeCustomCss = ClampStr(v, 2000);
             Dictionary<string, object> kbDict = null;
             if (dict.TryGetValue("keybinds", out v)) kbDict = v as Dictionary<string, object>;
@@ -567,6 +586,11 @@ namespace TerraLume
             dict["show_ai_rail"] = ShowAiRail;
             dict["autostart_bg"] = AutoStartBackground;
             dict["adblock_enabled"] = AdBlockEnabled;
+            dict["antivirus_enabled"] = AntivirusEnabled;
+            dict["antivirus_sound"] = AntivirusSound;
+            dict["bg_music_enabled"] = BgMusicEnabled;
+            dict["bg_music_track"] = BgMusicTrack;
+            dict["bg_music_volume"] = BgMusicVolume;
             dict["home_custom_css"] = HomeCustomCss ?? "";
             if (Keybinds == null) Keybinds = CreateDefaultKeybinds();
             Dictionary<string, object> kbOut = new Dictionary<string, object>();
@@ -757,22 +781,113 @@ namespace TerraLume
             try { if (File.Exists(WallpaperMimePath)) File.Delete(WallpaperMimePath); } catch { }
         }
 
+        private static readonly object _wpCacheLock = new object();
+        private static string _wpCacheKey = "";
+        private static string _wpCacheUri = "";
+
         public static string LoadWallpaperDataUri()
         {
             try
             {
                 if (!File.Exists(WallpaperPath)) return "";
+                FileInfo fi = new FileInfo(WallpaperPath);
+                if (fi.Length == 0 || fi.Length > 20 * 1024 * 1024) return "";
+                string key = fi.Length.ToString() + ":" + fi.LastWriteTimeUtc.Ticks.ToString();
+                lock (_wpCacheLock)
+                {
+                    if (_wpCacheKey == key && !string.IsNullOrEmpty(_wpCacheUri))
+                        return _wpCacheUri;
+                }
+
                 byte[] bytes = File.ReadAllBytes(WallpaperPath);
-                if (bytes.Length == 0 || bytes.Length > 6 * 1024 * 1024) return "";
                 string mime = "image/jpeg";
                 if (File.Exists(WallpaperMimePath))
                 {
                     string m = File.ReadAllText(WallpaperMimePath, Encoding.UTF8).Trim();
                     if (m.StartsWith("image/")) mime = m;
                 }
-                return "data:" + mime + ";base64," + Convert.ToBase64String(bytes);
+
+                // WebView2 NavigateToString имеет жёсткий лимит 2 МБ на весь HTML!
+                // Если файл обоев крупнее 900 КБ — аккуратно сжимаем в JPEG до 1920px (высокое качество, ~200-400 КБ).
+                if (bytes.Length > 900 * 1024)
+                {
+                    byte[] optimized = CompressWallpaperToJpeg(bytes, 1920, 82L);
+                    if (optimized != null && optimized.Length > 0 && optimized.Length <= 1150 * 1024)
+                    {
+                        bytes = optimized;
+                        mime = "image/jpeg";
+                    }
+                    else
+                    {
+                        byte[] optimized2 = CompressWallpaperToJpeg(bytes, 1600, 72L);
+                        if (optimized2 != null && optimized2.Length > 0 && optimized2.Length <= 1150 * 1024)
+                        {
+                            bytes = optimized2;
+                            mime = "image/jpeg";
+                        }
+                        else
+                        {
+                            return "";
+                        }
+                    }
+                }
+
+                string uri = "data:" + mime + ";base64," + Convert.ToBase64String(bytes);
+                lock (_wpCacheLock)
+                {
+                    _wpCacheKey = key;
+                    _wpCacheUri = uri;
+                }
+                return uri;
             }
             catch { return ""; }
+        }
+
+        private static byte[] CompressWallpaperToJpeg(byte[] srcBytes, int maxDim, long quality)
+        {
+            try
+            {
+                using (MemoryStream msIn = new MemoryStream(srcBytes))
+                using (System.Drawing.Image img = System.Drawing.Image.FromStream(msIn))
+                {
+                    int nw = img.Width;
+                    int nh = img.Height;
+                    if (nw <= 0 || nh <= 0) return null;
+                    if (nw > maxDim || nh > maxDim)
+                    {
+                        double ratio = Math.Min((double)maxDim / nw, (double)maxDim / nh);
+                        nw = Math.Max(1, (int)Math.Round(nw * ratio));
+                        nh = Math.Max(1, (int)Math.Round(nh * ratio));
+                    }
+                    using (System.Drawing.Bitmap bmp = new System.Drawing.Bitmap(nw, nh))
+                    {
+                        using (System.Drawing.Graphics g = System.Drawing.Graphics.FromImage(bmp))
+                        {
+                            g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
+                            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                            g.DrawImage(img, 0, 0, nw, nh);
+                        }
+                        System.Drawing.Imaging.ImageCodecInfo jpgEnc = null;
+                        System.Drawing.Imaging.ImageCodecInfo[] codecs = System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders();
+                        for (int i = 0; i < codecs.Length; i++)
+                        {
+                            if (codecs[i].MimeType == "image/jpeg") { jpgEnc = codecs[i]; break; }
+                        }
+                        if (jpgEnc == null) return null;
+                        using (System.Drawing.Imaging.EncoderParameters ep = new System.Drawing.Imaging.EncoderParameters(1))
+                        {
+                            ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
+                            using (MemoryStream msOut = new MemoryStream())
+                            {
+                                bmp.Save(msOut, jpgEnc, ep);
+                                return msOut.ToArray();
+                            }
+                        }
+                    }
+                }
+            }
+            catch { return null; }
         }
     }
 

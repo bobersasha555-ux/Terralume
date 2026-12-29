@@ -78,6 +78,10 @@ namespace TerraLume
         public readonly Stack<string> ForwardStack = new Stack<string>();
         public bool IsNavigatingHistory;
         public int BlockedAds;
+        public string YtAdBlockScriptId = "";
+        public bool ReaderActive;
+        public bool Translated;
+        public string TranslatedLang = "";
     }
 
     internal sealed class MainForm : Form
@@ -158,10 +162,19 @@ namespace TerraLume
         private readonly PictureBox _vpnBtn;
         private readonly VpnPopover _vpnPopover;
         private bool _vpnHover;
+        private readonly PictureBox _antivirusBtn;
+        private readonly AntivirusPopover _antivirusPopover;
+        private readonly AntivirusAlertToast _avToast;
+        private readonly System.Windows.Forms.Timer _avPulseTimer;
+        private float _avPulsePhase;
+        private bool _antivirusHover;
         private readonly PictureBox _adblockBtn;
         private readonly AdBlockPopover _adblockPopover;
         private bool _adblockHover;
+        private readonly PictureBox _readerBtn;
+        private bool _readerHover;
         private int _totalBlockedAds;
+        private int _adBlockUiPending;
         private readonly PictureBox _downloadsBtn;
         private readonly DownloadsPopover _downloadsPopover;
         private bool _downloadsHover;
@@ -169,8 +182,11 @@ namespace TerraLume
         private readonly PictureBox _passwordsBtn;
         private readonly PasswordsPopover _passwordsPopover;
         private bool _passwordsHover;
+        private readonly PictureBox _translateBtn;
+        private readonly TranslatePopover _translatePopover;
+        private bool _translateHover;
         private readonly System.Windows.Forms.Timer _iconAnimTimer;
-        private float _abScale = 1f, _vpnScale = 1f, _dlScale = 1f, _pwScale = 1f, _avScale = 1f;
+        private float _abScale = 1f, _rdScale = 1f, _vpnScale = 1f, _avSecScale = 1f, _trScale = 1f, _dlScale = 1f, _pwScale = 1f, _avScale = 1f;
         private bool _avatarHover;
         private DateTime _lastChatTouchUtc = DateTime.MinValue;
         private readonly ProfilePopover _profilePopover;
@@ -405,7 +421,7 @@ namespace TerraLume
 
             // Круглый значок блокировщика рекламы слева от аватарки
             _adblockPopover = new AdBlockPopover();
-            _adblockPopover.ToggleRequested += delegate
+            _adblockPopover.ToggleRequested += async delegate
             {
                 _cfg.AdBlockEnabled = !_cfg.AdBlockEnabled;
                 _cfg.Save();
@@ -413,6 +429,16 @@ namespace TerraLume
                 BrowserTab ct = CurrentTab();
                 if (_adblockPopover.Visible)
                     _adblockPopover.UpdateState(_cfg.AdBlockEnabled, _cfg.IsDark, _cfg.AccentColor, ct != null ? ct.BlockedAds : 0, _totalBlockedAds);
+                for (int i = 0; i < _tabs.Count; i++)
+                {
+                    BrowserTab t = _tabs[i];
+                    if (t != ct)
+                    {
+                        var _ = SyncAdBlockEarlyScriptAsync(t);
+                    }
+                }
+                if (ct != null && ct.Ready)
+                    await SyncAdBlockEarlyScriptAsync(ct);
                 if (!_showingHome && ct != null && ct.Ready && ct.LogicalUrl != null &&
                     !ct.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
                 {
@@ -431,9 +457,38 @@ namespace TerraLume
             _adblockBtn.Click += delegate
             {
                 if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
+                if (_antivirusPopover != null && _antivirusPopover.Visible) _antivirusPopover.HideQuiet();
                 if (_profilePopover != null && _profilePopover.Visible) _profilePopover.HideImmediate();
                 BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
                 _adblockPopover.ToggleFromAnchor(_adblockBtn, this, _cfg.AdBlockEnabled, _cfg.IsDark, _cfg.AccentColor, ct != null ? ct.BlockedAds : 0, _totalBlockedAds);
+            };
+
+            // Круглый значок режима чтения слева от блокировщика рекламы
+            _readerBtn = new PictureBox();
+            _readerBtn.Size = new Size(42, 42);
+            _readerBtn.Cursor = Cursors.Hand;
+            _readerBtn.BackColor = Color.Transparent;
+            ToolTip rdTip = new ToolTip();
+            rdTip.SetToolTip(_readerBtn, "Режим чтения");
+            _readerBtn.MouseEnter += delegate { _readerHover = true; StartIconAnim(); _readerBtn.Invalidate(); };
+            _readerBtn.MouseLeave += delegate { _readerHover = false; StartIconAnim(); _readerBtn.Invalidate(); };
+            _readerBtn.Paint += PaintReaderIcon;
+            _readerBtn.Click += delegate
+            {
+                if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
+                if (_antivirusPopover != null && _antivirusPopover.Visible) _antivirusPopover.HideQuiet();
+                if (_profilePopover != null && _profilePopover.Visible) _profilePopover.HideImmediate();
+                if (_adblockPopover != null && _adblockPopover.Visible) _adblockPopover.Hide();
+                if (_showingHome) return;
+                BrowserTab ct = CurrentTab();
+                if (ct == null || !ct.Ready || ct.View == null || ct.View.IsDisposed) return;
+                if (string.IsNullOrEmpty(ct.LogicalUrl) || ct.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase)) return;
+                try
+                {
+                    ct.View.CoreWebView2.ExecuteScriptAsync(
+                        ReaderMode.BuildToggleScript(_cfg.IsDark, _cfg.AccentColor, _cfg.FontFamily, _cfg.FontScale));
+                }
+                catch { }
             };
 
             // Круглый значок VPN (щит) справа от аватарки + плавно вылетающее окошко со всеми настройками VPN
@@ -451,9 +506,100 @@ namespace TerraLume
             _vpnBtn.Click += async delegate
             {
                 if (_adblockPopover != null && _adblockPopover.Visible) _adblockPopover.Hide();
+                if (_antivirusPopover != null && _antivirusPopover.Visible) _antivirusPopover.HideQuiet();
                 if (_downloadsPopover != null && _downloadsPopover.Visible) _downloadsPopover.Hide();
                 if (_passwordsPopover != null && _passwordsPopover.Visible) _passwordsPopover.Hide();
                 await _vpnPopover.ToggleFromAnchorAsync(_vpnBtn, this);
+            };
+
+            // Круглый значок Антивируса справа от VPN (веб-щит + автосканер сайтов + проверка загрузок через Windows Defender)
+            BrowserAntivirus.SoundEnabled = _cfg.AntivirusSound;
+            _avToast = new AntivirusAlertToast();
+            _avPulseTimer = new System.Windows.Forms.Timer { Interval = 45 };
+            _avPulseTimer.Tick += delegate
+            {
+                if (_closing || IsDisposed || _antivirusBtn == null) return;
+                if (!BrowserAntivirus.AlertActive)
+                {
+                    _avPulseTimer.Stop();
+                    _avPulsePhase = 0f;
+                    _antivirusBtn.Invalidate();
+                    return;
+                }
+                _avPulsePhase += 0.28f;
+                _antivirusBtn.Invalidate();
+            };
+            _antivirusPopover = new AntivirusPopover();
+            _avToast.Clicked += delegate
+            {
+                if (_closing || IsDisposed || _antivirusBtn == null) return;
+                _antivirusPopover.ToggleFromAnchor(_antivirusBtn, this, _cfg.AntivirusEnabled, _cfg.IsDark, _cfg.AccentColor);
+            };
+            _antivirusPopover.ToggleRequested += delegate
+            {
+                _cfg.AntivirusEnabled = !_cfg.AntivirusEnabled;
+                _cfg.Save();
+                if (_antivirusBtn != null) _antivirusBtn.Invalidate();
+                if (_antivirusPopover.Visible)
+                    _antivirusPopover.UpdateState(_cfg.AntivirusEnabled, _cfg.IsDark, _cfg.AccentColor);
+            };
+            _antivirusPopover.SoundToggleRequested += delegate
+            {
+                _cfg.AntivirusSound = !_cfg.AntivirusSound;
+                BrowserAntivirus.SoundEnabled = _cfg.AntivirusSound;
+                _cfg.Save();
+            };
+            _antivirusPopover.OpenUrlRequested += delegate (string url)
+            {
+                BeginInvoke((Action)(delegate { AddTab(url, true); }));
+            };
+            BrowserAntivirus.StateChanged += delegate
+            {
+                try
+                {
+                    if (!_closing && !IsDisposed && IsHandleCreated && _antivirusBtn != null)
+                        BeginInvoke((Action)(delegate
+                        {
+                            if (_closing || IsDisposed || _antivirusBtn == null) return;
+                            if (BrowserAntivirus.AlertActive && !_avPulseTimer.Enabled)
+                                _avPulseTimer.Start();
+                            _antivirusBtn.Invalidate();
+                        }));
+                }
+                catch { }
+            };
+            BrowserAntivirus.AlertRaised += delegate (string target, string reason)
+            {
+                try
+                {
+                    if (!_closing && !IsDisposed && IsHandleCreated && _antivirusBtn != null)
+                        BeginInvoke((Action)(delegate
+                        {
+                            if (_closing || IsDisposed || _antivirusBtn == null) return;
+                            if (!_avPulseTimer.Enabled) _avPulseTimer.Start();
+                            _antivirusBtn.Invalidate();
+                            _avToast.ShowAlert(_antivirusBtn, target, reason, _cfg.IsDark);
+                        }));
+                }
+                catch { }
+            };
+            _antivirusBtn = new PictureBox();
+            _antivirusBtn.Size = new Size(42, 42);
+            _antivirusBtn.Cursor = Cursors.Hand;
+            _antivirusBtn.BackColor = Color.Transparent;
+            ToolTip avTip = new ToolTip();
+            avTip.SetToolTip(_antivirusBtn, "Антивирус");
+            _antivirusBtn.MouseEnter += delegate { _antivirusHover = true; StartIconAnim(); _antivirusBtn.Invalidate(); };
+            _antivirusBtn.MouseLeave += delegate { _antivirusHover = false; StartIconAnim(); _antivirusBtn.Invalidate(); };
+            _antivirusBtn.Paint += PaintAntivirusIcon;
+            _antivirusBtn.Click += delegate
+            {
+                if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
+                if (_adblockPopover != null && _adblockPopover.Visible) _adblockPopover.Hide();
+                if (_downloadsPopover != null && _downloadsPopover.Visible) _downloadsPopover.Hide();
+                if (_passwordsPopover != null && _passwordsPopover.Visible) _passwordsPopover.Hide();
+                if (_profilePopover != null && _profilePopover.Visible) _profilePopover.HideImmediate();
+                _antivirusPopover.ToggleFromAnchor(_antivirusBtn, this, _cfg.AntivirusEnabled, _cfg.IsDark, _cfg.AccentColor);
             };
 
             // Кнопка меню загрузок и менеджер паролей на правой стороне панели
@@ -473,7 +619,9 @@ namespace TerraLume
                 _downloadsBtn.Invalidate();
                 if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
                 if (_adblockPopover != null && _adblockPopover.Visible) _adblockPopover.Hide();
+                if (_antivirusPopover != null && _antivirusPopover.Visible) _antivirusPopover.HideQuiet();
                 if (_passwordsPopover != null && _passwordsPopover.Visible) _passwordsPopover.Hide();
+                if (_translatePopover != null && _translatePopover.Visible) _translatePopover.Hide();
                 if (_profilePopover != null && _profilePopover.Visible) _profilePopover.HideImmediate();
                 _downloadsPopover.ToggleFromAnchor(_downloadsBtn, this, _cfg.IsDark, _cfg.AccentColor);
             };
@@ -505,11 +653,57 @@ namespace TerraLume
             {
                 if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
                 if (_adblockPopover != null && _adblockPopover.Visible) _adblockPopover.Hide();
+                if (_antivirusPopover != null && _antivirusPopover.Visible) _antivirusPopover.HideQuiet();
                 if (_downloadsPopover != null && _downloadsPopover.Visible) _downloadsPopover.Hide();
+                if (_translatePopover != null && _translatePopover.Visible) _translatePopover.Hide();
                 if (_profilePopover != null && _profilePopover.Visible) _profilePopover.HideImmediate();
                 BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
                 string curUrl = (ct != null) ? (ct.LogicalUrl ?? "") : "";
                 _passwordsPopover.ToggleFromAnchor(_passwordsBtn, this, _cfg.IsDark, _cfg.AccentColor, curUrl);
+            };
+
+            // Кнопка перевода страницы слева от менеджера паролей
+            _translatePopover = new TranslatePopover();
+            _translatePopover.TranslateRequested += delegate (string langCode)
+            {
+                BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
+                if (ct == null || !ct.Ready || ct.View == null || ct.View.IsDisposed) return;
+                if (string.IsNullOrEmpty(ct.LogicalUrl) || ct.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase)) return;
+                try
+                {
+                    ct.TranslatedLang = langCode;
+                    _translatePopover.UpdateState(_cfg.IsDark, _cfg.AccentColor, ct.Translated, ct.TranslatedLang, "Перевод страницы...");
+                    ct.View.CoreWebView2.ExecuteScriptAsync(PageTranslator.BuildStartScript(langCode));
+                }
+                catch { }
+            };
+            _translatePopover.RestoreRequested += delegate
+            {
+                BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
+                if (ct == null || !ct.Ready || ct.View == null || ct.View.IsDisposed) return;
+                try { ct.View.CoreWebView2.ExecuteScriptAsync(PageTranslator.RestoreScript); } catch { }
+            };
+            _translateBtn = new PictureBox();
+            _translateBtn.Size = new Size(42, 42);
+            _translateBtn.Cursor = Cursors.Hand;
+            _translateBtn.BackColor = Color.Transparent;
+            ToolTip trTip = new ToolTip();
+            trTip.SetToolTip(_translateBtn, "Перевести страницу");
+            _translateBtn.MouseEnter += delegate { _translateHover = true; StartIconAnim(); _translateBtn.Invalidate(); };
+            _translateBtn.MouseLeave += delegate { _translateHover = false; StartIconAnim(); _translateBtn.Invalidate(); };
+            _translateBtn.Paint += PaintTranslateIcon;
+            _translateBtn.Click += delegate
+            {
+                if (_vpnPopover != null && _vpnPopover.IsOpen) _vpnPopover.HideSmooth();
+                if (_adblockPopover != null && _adblockPopover.Visible) _adblockPopover.Hide();
+                if (_antivirusPopover != null && _antivirusPopover.Visible) _antivirusPopover.HideQuiet();
+                if (_downloadsPopover != null && _downloadsPopover.Visible) _downloadsPopover.Hide();
+                if (_passwordsPopover != null && _passwordsPopover.Visible) _passwordsPopover.Hide();
+                if (_profilePopover != null && _profilePopover.Visible) _profilePopover.HideImmediate();
+                BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
+                bool trOn = (ct != null && ct.Translated);
+                string trLang = (ct != null) ? ct.TranslatedLang : "";
+                _translatePopover.ToggleFromAnchor(_translateBtn, this, _cfg.IsDark, _cfg.AccentColor, trOn, trLang, "");
             };
 
             _profilePopover = new ProfilePopover();
@@ -662,10 +856,13 @@ namespace TerraLume
             _searchRow.Controls.Add(_fwdBtn);
             _searchRow.Controls.Add(_reloadBtn);
             _searchRow.Controls.Add(_addrWrap);
+            _searchRow.Controls.Add(_readerBtn);
             _searchRow.Controls.Add(_adblockBtn);
             _searchRow.Controls.Add(_avatarBtn);
             _searchRow.Controls.Add(_avatarEmailLbl);
             _searchRow.Controls.Add(_vpnBtn);
+            _searchRow.Controls.Add(_antivirusBtn);
+            _searchRow.Controls.Add(_translateBtn);
             _searchRow.Controls.Add(_passwordsBtn);
             _searchRow.Controls.Add(_downloadsBtn);
             _searchRow.Controls.Add(_menuBtn);
@@ -858,6 +1055,7 @@ namespace TerraLume
                 _suggestPopup.Dispose();
                 try { _profilePopover.HideImmediate(); _profilePopover.Dispose(); } catch { }
                 try { _aiPanel.DisposeViews(); } catch { }
+                try { BgMusicEngine.Stop(); } catch { }
                 try { _proxyBridge.Stop(); } catch { }
                 _cfg.Save();
             };
@@ -1518,6 +1716,8 @@ namespace TerraLume
                 }
                 _aiRail.Visible = true;
                 UpdateAvatarUI();
+                if (_cfg.BgMusicEnabled)
+                    BgMusicEngine.Apply(true, _cfg.BgMusicTrack, _cfg.BgMusicVolume);
                 if (!string.IsNullOrEmpty(_profile.Username))
                 {
                     string uCopy = _profile.Username;
@@ -2034,6 +2234,51 @@ namespace TerraLume
             _vpnPopover.ApplyTheme();
         }
 
+        private void ScheduleAdBlockUiUpdate()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _adBlockUiPending, 1) != 0)
+                return;
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                System.Threading.Thread.Sleep(220);
+                System.Threading.Interlocked.Exchange(ref _adBlockUiPending, 0);
+                if (_closing || IsDisposed) return;
+                try
+                {
+                    BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) UpdateAdBlockBtn(); }));
+                }
+                catch { }
+            });
+        }
+
+        private async Task SyncAdBlockEarlyScriptAsync(BrowserTab tab)
+        {
+            if (tab == null || !tab.Ready || tab.View == null || tab.View.IsDisposed) return;
+            CoreWebView2 core = tab.View.CoreWebView2;
+            if (core == null) return;
+            try
+            {
+                if (_cfg.AdBlockEnabled)
+                {
+                    if (string.IsNullOrEmpty(tab.YtAdBlockScriptId))
+                    {
+                        tab.YtAdBlockScriptId = await core.AddScriptToExecuteOnDocumentCreatedAsync(AdBlocker.YouTubeEarlyScript);
+                    }
+                    await core.ExecuteScriptAsync("window.__tlAbOff=false;");
+                }
+                else
+                {
+                    if (!string.IsNullOrEmpty(tab.YtAdBlockScriptId))
+                    {
+                        try { core.RemoveScriptToExecuteOnDocumentCreated(tab.YtAdBlockScriptId); } catch { }
+                        tab.YtAdBlockScriptId = "";
+                    }
+                    await core.ExecuteScriptAsync("window.__tlAbOff=true;");
+                }
+            }
+            catch { }
+        }
+
         private void UpdateAdBlockBtn()
         {
             if (_adblockBtn == null) return;
@@ -2069,8 +2314,11 @@ namespace TerraLume
         private void OnIconAnimTick(object sender, EventArgs e)
         {
             bool any = false;
+            any |= StepScale(ref _rdScale, _readerHover, _readerBtn);
             any |= StepScale(ref _abScale, _adblockHover, _adblockBtn);
             any |= StepScale(ref _vpnScale, _vpnHover, _vpnBtn);
+            any |= StepScale(ref _avSecScale, _antivirusHover, _antivirusBtn);
+            any |= StepScale(ref _trScale, _translateHover, _translateBtn);
             any |= StepScale(ref _dlScale, _downloadsHover, _downloadsBtn);
             any |= StepScale(ref _pwScale, _passwordsHover, _passwordsBtn);
             any |= StepScale(ref _avScale, _avatarHover, _avatarBtn);
@@ -2248,15 +2496,221 @@ namespace TerraLume
             }
         }
 
+        private void UpdateReaderBtn()
+        {
+            if (_readerBtn == null) return;
+            _readerBtn.BackColor = _cfg.IsDark ? Color.FromArgb(53, 54, 58) : Color.White;
+            _readerBtn.Invalidate();
+        }
+
+        private void PaintReaderIcon(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TranslateTransform(_readerBtn.Width * 0.5f, _readerBtn.Height * 0.5f);
+            g.ScaleTransform(_rdScale, _rdScale);
+            g.TranslateTransform(-16.5f, -16.5f);
+            bool dark = _cfg.IsDark;
+            BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
+            bool on = (ct != null && ct.ReaderActive);
+            Color ac = _cfg.AccentColor;
+            Color bgCircle = on
+                ? Color.FromArgb(dark ? 54 : 34, ac.R, ac.G, ac.B)
+                : (_readerHover
+                    ? (dark ? Color.FromArgb(72, 75, 80) : Color.FromArgb(232, 234, 237))
+                    : (dark ? Color.FromArgb(41, 42, 45) : Color.FromArgb(241, 243, 244)));
+            Color borderCol = on
+                ? ac
+                : (_readerHover
+                    ? ac
+                    : (dark ? Color.FromArgb(80, 84, 90) : Color.FromArgb(210, 213, 218)));
+            Color fgCol = on
+                ? (dark ? ControlPaint.Light(ac, 0.35f) : ac)
+                : (dark ? Color.FromArgb(216, 222, 230) : Color.FromArgb(75, 82, 92));
+
+            using (SolidBrush br = new SolidBrush(bgCircle))
+                g.FillEllipse(br, 1, 1, 31, 31);
+            using (Pen bp = new Pen(borderCol, 1.2f))
+                g.DrawEllipse(bp, 1, 1, 31, 31);
+            // Иконка открытой книги / статьи
+            using (Pen kp = new Pen(fgCol, 1.6f))
+            {
+                kp.StartCap = LineCap.Round;
+                kp.EndCap = LineCap.Round;
+                kp.LineJoin = LineJoin.Round;
+                // Левая страница
+                g.DrawLines(kp, new PointF[] {
+                    new PointF(16.5f, 11.5f),
+                    new PointF(11.0f, 10.5f),
+                    new PointF(9.5f, 11.5f),
+                    new PointF(9.5f, 21.8f),
+                    new PointF(16.5f, 22.8f)
+                });
+                // Правая страница
+                g.DrawLines(kp, new PointF[] {
+                    new PointF(16.5f, 11.5f),
+                    new PointF(22.0f, 10.5f),
+                    new PointF(23.5f, 11.5f),
+                    new PointF(23.5f, 21.8f),
+                    new PointF(16.5f, 22.8f)
+                });
+                // Корешок
+                g.DrawLine(kp, 16.5f, 11.5f, 16.5f, 22.8f);
+            }
+        }
+
+        private void UpdateTranslateBtn()
+        {
+            if (_translateBtn == null) return;
+            _translateBtn.BackColor = _cfg.IsDark ? Color.FromArgb(53, 54, 58) : Color.White;
+            _translateBtn.Invalidate();
+        }
+
+        private void PaintTranslateIcon(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            g.TranslateTransform(_translateBtn.Width * 0.5f, _translateBtn.Height * 0.5f);
+            g.ScaleTransform(_trScale, _trScale);
+            g.TranslateTransform(-16.5f, -16.5f);
+            bool dark = _cfg.IsDark;
+            BrowserTab ct = (!_showingHome) ? CurrentTab() : null;
+            bool on = (ct != null && ct.Translated);
+            Color ac = _cfg.AccentColor;
+            Color bgCircle = on
+                ? Color.FromArgb(dark ? 54 : 34, ac.R, ac.G, ac.B)
+                : (_translateHover
+                    ? (dark ? Color.FromArgb(72, 75, 80) : Color.FromArgb(232, 234, 237))
+                    : (dark ? Color.FromArgb(41, 42, 45) : Color.FromArgb(241, 243, 244)));
+            Color borderCol = (on || _translateHover)
+                ? ac
+                : (dark ? Color.FromArgb(80, 84, 90) : Color.FromArgb(210, 213, 218));
+            Color fg = on
+                ? (dark ? ControlPaint.Light(ac, 0.35f) : ac)
+                : (dark ? Color.FromArgb(226, 230, 235) : Color.FromArgb(65, 70, 76));
+
+            using (SolidBrush br = new SolidBrush(bgCircle)) g.FillEllipse(br, 1, 1, 31, 31);
+            using (Pen bp = new Pen(borderCol, 1.2f)) g.DrawEllipse(bp, 1, 1, 31, 31);
+
+            // Лаконичный значок перевода «A» + «文»
+            using (Font f1 = new Font("Segoe UI", 9.2f, FontStyle.Bold))
+            using (SolidBrush tb = new SolidBrush(fg))
+            {
+                g.DrawString("A", f1, tb, new PointF(7.2f, 8.0f));
+            }
+            using (Pen tp = new Pen(fg, 1.45f))
+            {
+                tp.StartCap = LineCap.Round; tp.EndCap = LineCap.Round;
+                g.DrawLine(tp, 17.5f, 13.0f, 24.5f, 13.0f);
+                g.DrawLine(tp, 21.0f, 10.6f, 21.0f, 13.0f);
+                g.DrawLine(tp, 23.2f, 13.0f, 17.8f, 21.5f);
+                g.DrawLine(tp, 18.8f, 15.6f, 23.8f, 21.5f);
+            }
+        }
+
         private void UpdateVpnBtnTheme()
         {
             if (_vpnBtn == null) return;
             _vpnBtn.BackColor = _cfg.IsDark ? Color.FromArgb(53, 54, 58) : Color.White;
             _vpnBtn.Invalidate();
             UpdateAdBlockBtn();
+            UpdateReaderBtn();
+            UpdateTranslateBtn();
+            if (_antivirusBtn != null) { _antivirusBtn.BackColor = _vpnBtn.BackColor; _antivirusBtn.Invalidate(); }
             if (_downloadsBtn != null) { _downloadsBtn.BackColor = _vpnBtn.BackColor; _downloadsBtn.Invalidate(); }
             if (_passwordsBtn != null) { _passwordsBtn.BackColor = _vpnBtn.BackColor; _passwordsBtn.Invalidate(); }
             UpdateVpnPopoverState();
+        }
+
+        private void PaintAntivirusIcon(object sender, PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TranslateTransform(_antivirusBtn.Width * 0.5f, _antivirusBtn.Height * 0.5f);
+            bool dark = _cfg.IsDark;
+            bool on = _cfg.AntivirusEnabled;
+            bool alert = BrowserAntivirus.AlertActive;
+            float pulse = alert ? (0.5f + 0.5f * (float)Math.Sin(_avPulsePhase)) : 0f;
+            float dynScale = _avSecScale * (alert ? (1.0f + 0.08f * pulse) : 1.0f);
+            g.ScaleTransform(dynScale, dynScale);
+            g.TranslateTransform(-16.5f, -16.5f);
+
+            // Яркое пульсирующее красное кольцо при обнаружении угрозы / подозрительного файла!
+            if (alert)
+            {
+                int ga = (int)(55 + 115 * pulse);
+                using (SolidBrush halo = new SolidBrush(Color.FromArgb(ga, 239, 68, 68)))
+                    g.FillEllipse(halo, -2f - 2f * pulse, -2f - 2f * pulse, 37f + 4f * pulse, 37f + 4f * pulse);
+            }
+
+            Color accentCol = alert ? Color.FromArgb(239, 68, 68) : Color.FromArgb(14, 165, 233);
+            Color bgCircle = alert
+                ? Color.FromArgb(215, 220, 38, 38)
+                : (on
+                    ? Color.FromArgb(dark ? 42 : 28, accentCol.R, accentCol.G, accentCol.B)
+                    : (_antivirusHover
+                        ? (dark ? Color.FromArgb(72, 75, 80) : Color.FromArgb(232, 234, 237))
+                        : (dark ? Color.FromArgb(41, 42, 45) : Color.FromArgb(241, 243, 244))));
+            Color borderCol = alert
+                ? Color.FromArgb(254, 202, 202)
+                : (on
+                    ? (_antivirusHover ? Color.FromArgb(56, 189, 248) : accentCol)
+                    : (_antivirusHover
+                        ? _cfg.AccentColor
+                        : (dark ? Color.FromArgb(80, 84, 90) : Color.FromArgb(210, 213, 218))));
+            Color fgCol = alert
+                ? Color.White
+                : (on
+                    ? (dark ? Color.FromArgb(56, 189, 248) : Color.FromArgb(2, 132, 199))
+                    : (dark ? Color.FromArgb(190, 196, 204) : Color.FromArgb(95, 100, 108)));
+
+            using (SolidBrush br = new SolidBrush(bgCircle))
+                g.FillEllipse(br, 1, 1, 31, 31);
+            using (Pen bp = new Pen(borderCol, alert ? 1.8f : 1.2f))
+                g.DrawEllipse(bp, 1, 1, 31, 31);
+
+            // Иконка антивируса: щит с защитным крестиком (при тревоге — восклицательный знак!)
+            using (GraphicsPath sh = new GraphicsPath())
+            {
+                sh.AddLine(16.5f, 8.8f, 23.0f, 11.5f);
+                sh.AddLine(23.0f, 11.5f, 23.0f, 16.0f);
+                sh.AddBezier(23.0f, 16.0f, 23.0f, 20.2f, 20.1f, 23.0f, 16.5f, 24.4f);
+                sh.AddBezier(16.5f, 24.4f, 12.9f, 23.0f, 10.0f, 20.2f, 10.0f, 16.0f);
+                sh.AddLine(10.0f, 16.0f, 10.0f, 11.5f);
+                sh.CloseFigure();
+                using (Pen sp = new Pen(fgCol, 1.8f))
+                {
+                    sp.LineJoin = LineJoin.Round;
+                    g.DrawPath(sp, sh);
+                }
+            }
+            if (alert)
+            {
+                using (Pen cp = new Pen(Color.White, 2.0f))
+                {
+                    cp.StartCap = LineCap.Round;
+                    cp.EndCap = LineCap.Round;
+                    g.DrawLine(cp, 16.5f, 12.8f, 16.5f, 17.6f);
+                }
+                using (SolidBrush dot = new SolidBrush(Color.White))
+                    g.FillEllipse(dot, 15.4f, 19.6f, 2.2f, 2.2f);
+            }
+            else
+            {
+                using (Pen cp = new Pen(fgCol, 1.8f))
+                {
+                    cp.StartCap = LineCap.Round;
+                    cp.EndCap = LineCap.Round;
+                    g.DrawLine(cp, 16.5f, 13.0f, 16.5f, 19.6f);
+                    g.DrawLine(cp, 13.2f, 16.3f, 19.8f, 16.3f);
+                }
+            }
+            if (BrowserAntivirus.Scanning && !alert)
+            {
+                using (SolidBrush sb = new SolidBrush(Color.FromArgb(56, 189, 248)))
+                    g.FillEllipse(sb, 23, 2, 8, 8);
+            }
         }
 
         private void PaintVpnIcon(object sender, PaintEventArgs e)
@@ -3548,6 +4002,7 @@ namespace TerraLume
             _menuBtn.Location = new Point(barW - 42, (barH - _menuBtn.Height) / 2);
             _downloadsBtn.Location = new Point(_menuBtn.Left - _downloadsBtn.Width - 2, (barH - _downloadsBtn.Height) / 2);
             _passwordsBtn.Location = new Point(_downloadsBtn.Left - _passwordsBtn.Width + 2, (barH - _passwordsBtn.Height) / 2);
+            _translateBtn.Location = new Point(_passwordsBtn.Left - _translateBtn.Width + 2, (barH - _translateBtn.Height) / 2);
 
             _avatarBtn.Visible = (_profile != null);
             int avX = (barW - _avatarBtn.Width) / 2;
@@ -3570,11 +4025,17 @@ namespace TerraLume
             _vpnBtn.Visible = true;
             _vpnBtn.Location = new Point(vpnX, (barH - _vpnBtn.Height) / 2);
 
+            _antivirusBtn.Visible = true;
+            _antivirusBtn.Location = new Point(_vpnBtn.Right + 4, (barH - _antivirusBtn.Height) / 2);
+
             int abAnchorRight = _avatarBtn.Visible ? _avatarBtn.Left : _vpnBtn.Left;
             _adblockBtn.Visible = true;
             _adblockBtn.Location = new Point(abAnchorRight - _adblockBtn.Width - 4, (barH - _adblockBtn.Height) / 2);
 
-            int centerLimit = Math.Min(_adblockBtn.Left, showEmail ? _avatarEmailLbl.Left : _adblockBtn.Left);
+            _readerBtn.Visible = true;
+            _readerBtn.Location = new Point(_adblockBtn.Left - _readerBtn.Width - 4, (barH - _readerBtn.Height) / 2);
+
+            int centerLimit = Math.Min(_readerBtn.Left, showEmail ? _avatarEmailLbl.Left : _readerBtn.Left);
             int maxLeft = Math.Max(0, centerLimit - 116 - 20);
             int compactW = Math.Min(320, maxLeft);
             _addrWrap.Visible = (compactW >= 110);
@@ -4318,8 +4779,33 @@ namespace TerraLume
                     if (!args.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase) &&
                         !args.Uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase))
                     {
+                        if (_cfg.AntivirusEnabled)
+                        {
+                            string avReason;
+                            if (BrowserAntivirus.CheckUrl(args.Uri, out avReason))
+                            {
+                                args.Cancel = true;
+                                BrowserAntivirus.RecordBlockedSite(args.Uri, avReason);
+                                string warnUrl = args.Uri;
+                                string warnReason = avReason;
+                                BeginInvoke((Action)(delegate
+                                {
+                                    if (_closing || IsDisposed || !tab.Ready || tab.View == null || tab.View.IsDisposed) return;
+                                    try
+                                    {
+                                        string html = BrowserAntivirus.BuildWarningHtml(warnUrl, warnReason, _cfg.IsDark, _cfg.AccentColor);
+                                        tab.View.CoreWebView2.NavigateToString(html);
+                                    }
+                                    catch { }
+                                }));
+                                return;
+                            }
+                        }
                         tab.BlockedAds = 0;
-                        if (tab == CurrentTab()) BeginInvoke((Action)(delegate { UpdateAdBlockBtn(); }));
+                        tab.ReaderActive = false;
+                        tab.Translated = false;
+                        tab.TranslatedLang = "";
+                        if (tab == CurrentTab()) BeginInvoke((Action)(delegate { UpdateAdBlockBtn(); UpdateReaderBtn(); UpdateTranslateBtn(); }));
                     }
                     // Не даём Chromium восстанавливать мёртвый скелетон NavigateToString кнопкой «Назад/Вперёд» (в т.ч. с кнопки мыши)!
                     if (args.NavigationKind == CoreWebView2NavigationKind.BackOrForward &&
@@ -4354,6 +4840,8 @@ namespace TerraLume
                         {
                             if (_cfg.AdBlockEnabled)
                                 core.ExecuteScriptAsync(AdBlocker.CosmeticScript);
+                            if (_cfg.AntivirusEnabled)
+                                core.ExecuteScriptAsync(BrowserAntivirus.PageScanScript);
                             core.ExecuteScriptAsync(PasswordStore.CaptureScript);
                         }
                     }
@@ -4441,6 +4929,12 @@ namespace TerraLume
                             long tot = 0;
                             try { tot = (long)(op.TotalBytesToReceive ?? 0); } catch { }
                             DownloadEntry entry = DownloadsStore.Add(args.ResultFilePath, op.Uri, tot);
+                            if (_cfg.AntivirusEnabled)
+                            {
+                                string preReason;
+                                if (BrowserAntivirus.CheckDownloadStart(op.Uri, args.ResultFilePath, out preReason))
+                                    BrowserAntivirus.RecordDownloadWarning(entry.FileName, preReason);
+                            }
                             BeginInvoke((Action)(delegate
                             {
                                 if (_closing || IsDisposed) return;
@@ -4473,7 +4967,12 @@ namespace TerraLume
                                 BeginInvoke((Action)(delegate
                                 {
                                     if (_closing || IsDisposed) return;
-                                    if (st == "completed") _downloadsDot = true;
+                                    if (st == "completed")
+                                    {
+                                        _downloadsDot = true;
+                                        if (_cfg.AntivirusEnabled && !string.IsNullOrEmpty(op.ResultFilePath))
+                                            BrowserAntivirus.ScanFileAsync(op.ResultFilePath, null);
+                                    }
                                     _downloadsBtn.Invalidate();
                                     if (_downloadsPopover != null && _downloadsPopover.Visible)
                                         _downloadsPopover.RefreshData();
@@ -4492,21 +4991,47 @@ namespace TerraLume
 
                 try
                 {
-                    core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+                    // Не перехватываем Media/Font/Stylesheet/TextTrack/Websocket, чтобы потоковое видео (YouTube) грузилось без задержек!
+                    CoreWebView2WebResourceContext[] filterContexts = new CoreWebView2WebResourceContext[]
+                    {
+                        CoreWebView2WebResourceContext.Script,
+                        CoreWebView2WebResourceContext.XmlHttpRequest,
+                        CoreWebView2WebResourceContext.Fetch,
+                        CoreWebView2WebResourceContext.Image,
+                        CoreWebView2WebResourceContext.Ping,
+                        CoreWebView2WebResourceContext.Other
+                    };
+                    for (int fi = 0; fi < filterContexts.Length; fi++)
+                        core.AddWebResourceRequestedFilter("*", filterContexts[fi]);
+
+                    var _initAb = SyncAdBlockEarlyScriptAsync(tab);
+
                     core.WebResourceRequested += delegate (object s, CoreWebView2WebResourceRequestedEventArgs args)
                     {
                         try
                         {
-                            if (!_cfg.AdBlockEnabled) return;
-                            if (args.ResourceContext == CoreWebView2WebResourceContext.Document) return;
-                            string reqUri = args.Request != null ? (args.Request.Uri ?? "") : "";
-                            if (AdBlocker.ShouldBlock(reqUri))
+                            if (args.ResourceContext != CoreWebView2WebResourceContext.Document)
                             {
-                                args.Response = core.Environment.CreateWebResourceResponse(null, 200, "OK", "Content-Type: text/plain");
-                                tab.BlockedAds++;
-                                System.Threading.Interlocked.Increment(ref _totalBlockedAds);
-                                if (tab == CurrentTab())
-                                    BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) UpdateAdBlockBtn(); }));
+                                string reqUri = args.Request != null ? (args.Request.Uri ?? "") : "";
+                                if (AdBlocker.IsFastBypassUrl(reqUri))
+                                    return;
+                                if (_cfg.AntivirusEnabled)
+                                {
+                                    string avResReason;
+                                    if (BrowserAntivirus.CheckResource(reqUri, out avResReason))
+                                    {
+                                        args.Response = AdBlocker.BuildBlockedResponse(core.Environment, args.ResourceContext, reqUri);
+                                        return;
+                                    }
+                                }
+                                if (_cfg.AdBlockEnabled && AdBlocker.ShouldBlock(reqUri))
+                                {
+                                    args.Response = AdBlocker.BuildBlockedResponse(core.Environment, args.ResourceContext, reqUri);
+                                    tab.BlockedAds++;
+                                    System.Threading.Interlocked.Increment(ref _totalBlockedAds);
+                                    if (tab == CurrentTab())
+                                        ScheduleAdBlockUiUpdate();
+                                }
                             }
                         }
                         catch { }
@@ -4519,6 +5044,8 @@ namespace TerraLume
                             {
                                 if (_cfg.AdBlockEnabled)
                                     core.ExecuteScriptAsync(AdBlocker.CosmeticScript);
+                                if (_cfg.AntivirusEnabled)
+                                    core.ExecuteScriptAsync(BrowserAntivirus.PageScanScript);
                                 core.ExecuteScriptAsync(PasswordStore.CaptureScript);
                             }
                         }
@@ -5326,6 +5853,8 @@ namespace TerraLume
             UpdateAddressBar(t, true);
             UpdateNavButtons(t);
             UpdateAdBlockBtn();
+            UpdateReaderBtn();
+            UpdateTranslateBtn();
             if (_passwordsBtn != null) _passwordsBtn.Invalidate();
         }
 
@@ -6055,6 +6584,137 @@ namespace TerraLume
                     return;
                 }
 
+                if (action == "tl_av_page_alert")
+                {
+                    if (!_cfg.AntivirusEnabled) return;
+                    object oCnt, oTgt, oRsn;
+                    int cnt = 1;
+                    if (msg.TryGetValue("count", out oCnt) && oCnt != null)
+                        try { cnt = Math.Max(1, Math.Min(50, Convert.ToInt32(oCnt))); } catch { cnt = 1; }
+                    string tgt = msg.TryGetValue("target", out oTgt) ? Convert.ToString(oTgt) : "";
+                    string rsn = msg.TryGetValue("reason", out oRsn) ? Convert.ToString(oRsn) : "";
+                    BrowserAntivirus.RecordPageAlert(tgt, rsn, cnt);
+                    return;
+                }
+
+                if (action == "tl_av_back")
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        if (_closing || IsDisposed) return;
+                        GoBackTab(sourceTab);
+                    }));
+                    return;
+                }
+
+                if (action == "tl_av_proceed")
+                {
+                    object oUrl;
+                    string u = msg.TryGetValue("url", out oUrl) ? Convert.ToString(oUrl) : "";
+                    if (!string.IsNullOrEmpty(u))
+                    {
+                        BrowserAntivirus.AllowHostOnce(u);
+                        BeginInvoke((Action)(delegate
+                        {
+                            if (_closing || IsDisposed) return;
+                            NavigateTab(sourceTab, u);
+                        }));
+                    }
+                    return;
+                }
+
+                if (action == "tl_tr_batch")
+                {
+                    object oRun, oLang, oIdxs, oTexts;
+                    int runId = msg.TryGetValue("run", out oRun) ? Convert.ToInt32(oRun) : 0;
+                    string lang = msg.TryGetValue("lang", out oLang) ? Convert.ToString(oLang) : "ru";
+                    System.Collections.IList rawIdxs = msg.TryGetValue("idxs", out oIdxs) ? (oIdxs as System.Collections.IList) : null;
+                    System.Collections.IList rawTexts = msg.TryGetValue("texts", out oTexts) ? (oTexts as System.Collections.IList) : null;
+                    if (rawIdxs != null && rawTexts != null && rawIdxs.Count > 0 && rawIdxs.Count == rawTexts.Count)
+                    {
+                        List<int> idxs = new List<int>(rawIdxs.Count);
+                        List<string> texts = new List<string>(rawTexts.Count);
+                        for (int ti = 0; ti < rawIdxs.Count; ti++)
+                        {
+                            idxs.Add(Convert.ToInt32(rawIdxs[ti]));
+                            texts.Add(Convert.ToString(rawTexts[ti]) ?? "");
+                        }
+                        Task.Factory.StartNew(delegate
+                        {
+                            List<string> outs = PageTranslator.TranslateBatch(texts, lang);
+                            JavaScriptSerializer tjs = new JavaScriptSerializer();
+                            string idxsJson = tjs.Serialize(idxs);
+                            string outsJson = tjs.Serialize(outs);
+                            try
+                            {
+                                BeginInvoke((Action)(delegate
+                                {
+                                    if (_closing || IsDisposed || !sourceTab.Ready || sourceTab.View == null || sourceTab.View.IsDisposed) return;
+                                    try { sourceTab.View.CoreWebView2.ExecuteScriptAsync("if(window.tlTrApply)window.tlTrApply(" + runId + "," + idxsJson + "," + outsJson + ");"); } catch { }
+                                }));
+                            }
+                            catch { }
+                        });
+                    }
+                    return;
+                }
+
+                if (action == "tl_tr_start")
+                {
+                    object oLang;
+                    string lang = msg.TryGetValue("lang", out oLang) ? Convert.ToString(oLang) : "ru";
+                    sourceTab.Translated = true;
+                    sourceTab.TranslatedLang = lang;
+                    if (sourceTab == CurrentTab())
+                        BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) { UpdateTranslateBtn(); if (_translatePopover != null && _translatePopover.Visible) _translatePopover.UpdateState(_cfg.IsDark, _cfg.AccentColor, true, lang, "Перевод 0%..."); } }));
+                    return;
+                }
+
+                if (action == "tl_tr_prog")
+                {
+                    object oLang, oDone, oTot;
+                    string lang = msg.TryGetValue("lang", out oLang) ? Convert.ToString(oLang) : "ru";
+                    int done = msg.TryGetValue("done", out oDone) ? Convert.ToInt32(oDone) : 0;
+                    int tot = msg.TryGetValue("total", out oTot) ? Math.Max(1, Convert.ToInt32(oTot)) : 1;
+                    int pct = Math.Min(100, (int)Math.Round(100.0 * done / tot));
+                    string stTxt = (done >= tot) ? ("Переведено: " + PageTranslator.GetLangLabel(lang)) : ("Перевод " + pct + "%...");
+                    sourceTab.Translated = true;
+                    sourceTab.TranslatedLang = lang;
+                    if (sourceTab == CurrentTab())
+                        BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) { UpdateTranslateBtn(); if (_translatePopover != null && _translatePopover.Visible) _translatePopover.UpdateState(_cfg.IsDark, _cfg.AccentColor, true, lang, stTxt); } }));
+                    return;
+                }
+
+                if (action == "tl_tr_done")
+                {
+                    object oLang;
+                    string lang = msg.TryGetValue("lang", out oLang) ? Convert.ToString(oLang) : "ru";
+                    sourceTab.Translated = true;
+                    sourceTab.TranslatedLang = lang;
+                    if (sourceTab == CurrentTab())
+                        BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) { UpdateTranslateBtn(); if (_translatePopover != null && _translatePopover.Visible) _translatePopover.UpdateState(_cfg.IsDark, _cfg.AccentColor, true, lang, "Переведено: " + PageTranslator.GetLangLabel(lang)); } }));
+                    return;
+                }
+
+                if (action == "tl_tr_restored")
+                {
+                    sourceTab.Translated = false;
+                    sourceTab.TranslatedLang = "";
+                    if (sourceTab == CurrentTab())
+                        BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) { UpdateTranslateBtn(); if (_translatePopover != null && _translatePopover.Visible) _translatePopover.UpdateState(_cfg.IsDark, _cfg.AccentColor, false, "", ""); } }));
+                    return;
+                }
+
+                if (action == "tl_reader_state")
+                {
+                    object oAct;
+                    bool on = msg.TryGetValue("active", out oAct) && oAct != null && Convert.ToBoolean(oAct);
+                    sourceTab.ReaderActive = on;
+                    if (sourceTab == CurrentTab())
+                        BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) UpdateReaderBtn(); }));
+                    return;
+                }
+
                 if (action == "tl_ad_hidden")
                 {
                     if (!_cfg.AdBlockEnabled) return;
@@ -6065,7 +6725,7 @@ namespace TerraLume
                     sourceTab.BlockedAds += n;
                     System.Threading.Interlocked.Add(ref _totalBlockedAds, n);
                     if (sourceTab == CurrentTab())
-                        BeginInvoke((Action)(delegate { if (!_closing && !IsDisposed) UpdateAdBlockBtn(); }));
+                        ScheduleAdBlockUiUpdate();
                     return;
                 }
 
@@ -6702,6 +7362,30 @@ namespace TerraLume
                         _cfg.AllowNewTabs = Convert.ToBoolean(valObj);
                         _cfg.Save();
                         _tabStrip.SetShowNewTabButton(_cfg.AllowNewTabs);
+                        return;
+                    }
+                    else if (key == "bg_music_enabled")
+                    {
+                        _cfg.BgMusicEnabled = Convert.ToBoolean(valObj);
+                        BgMusicEngine.Apply(_cfg.BgMusicEnabled, _cfg.BgMusicTrack, _cfg.BgMusicVolume);
+                    }
+                    else if (key == "bg_music_track")
+                    {
+                        string mt = Convert.ToString(valObj).ToLowerInvariant();
+                        if (BgMusicCatalog.IsValid(mt))
+                        {
+                            _cfg.BgMusicTrack = mt;
+                            _cfg.BgMusicEnabled = true;
+                            BgMusicEngine.Apply(true, _cfg.BgMusicTrack, _cfg.BgMusicVolume);
+                        }
+                    }
+                    else if (key == "bg_music_volume")
+                    {
+                        int mv = Convert.ToInt32(valObj);
+                        if (mv < 0) mv = 0; if (mv > 100) mv = 100;
+                        _cfg.BgMusicVolume = mv;
+                        BgMusicEngine.SetVolume(mv);
+                        _cfg.Save();
                         return;
                     }
                     else if (key == "autostart_bg")

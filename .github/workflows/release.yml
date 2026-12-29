@@ -49,14 +49,14 @@ jobs:
             -OutDir "$env:GITHUB_WORKSPACE\release" `
             -NoDesktopCopy
 
-      - name: Update Terralume Pre-release
+      - name: Update Terralume Release (Latest)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: Terralume
           name: TerraLume
           body_path: RELEASE_NOTES.md
-          prerelease: true
-          make_latest: "false"
+          prerelease: false
+          make_latest: "true"
           files: |
             release/TerraLume.exe
             release/TerraLumeSetup.exe

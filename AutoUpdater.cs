@@ -21,7 +21,7 @@ namespace TerraLume
 
     internal static class AutoUpdater
     {
-        public const string CurrentVersion = "0.2";
+        public const string CurrentVersion = "0.3";
         // Укажите публичный HTTPS URL файла version.json (например, GitHub Releases),
         // чтобы все установленные клиенты автоматически получали обновления при новом релизе.
         public const string DefaultUpdateUrl = "https://github.com/bobersasha555-ux/Terralume/releases/download/Terralume/version.json";

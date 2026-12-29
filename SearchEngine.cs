@@ -383,10 +383,41 @@ namespace TerraLume
         private static readonly object AiCacheLock = new object();
         private static readonly Dictionary<string, AiCacheEntry> AiCache = new Dictionary<string, AiCacheEntry>(StringComparer.OrdinalIgnoreCase);
 
+        private static void GetSystemLanguageInfo(out string iso2, out string engName, out string nativeName)
+        {
+            System.Globalization.CultureInfo ci = System.Globalization.CultureInfo.CurrentCulture;
+            if (ci == null || ci.IsNeutralCulture || string.IsNullOrEmpty(ci.TwoLetterISOLanguageName) || ci.TwoLetterISOLanguageName == "iv")
+                ci = System.Globalization.CultureInfo.InstalledUICulture;
+            if (ci == null || string.IsNullOrEmpty(ci.TwoLetterISOLanguageName) || ci.TwoLetterISOLanguageName == "iv")
+                ci = System.Globalization.CultureInfo.CurrentUICulture;
+            if (ci == null || string.IsNullOrEmpty(ci.TwoLetterISOLanguageName) || ci.TwoLetterISOLanguageName == "iv")
+            {
+                iso2 = "en";
+                engName = "English";
+                nativeName = "English";
+                return;
+            }
+            iso2 = (ci.TwoLetterISOLanguageName ?? "en").ToLowerInvariant();
+            engName = string.IsNullOrEmpty(ci.EnglishName) ? iso2 : ci.EnglishName;
+            nativeName = string.IsNullOrEmpty(ci.NativeName) ? engName : ci.NativeName;
+            int paren = engName.IndexOf('(');
+            if (paren > 0) engName = engName.Substring(0, paren).Trim();
+            int np = nativeName.IndexOf('(');
+            if (np > 0) nativeName = nativeName.Substring(0, np).Trim();
+        }
+
+        private static string GetAiCacheKey(string query)
+        {
+            string iso, eng, nat;
+            GetSystemLanguageInfo(out iso, out eng, out nat);
+            return iso + "|" + (query ?? "").Trim().ToLowerInvariant();
+        }
+
         public static AiOverviewResponse TryGetCachedAiOverview(string query)
         {
-            string q = (query ?? "").Trim().ToLowerInvariant();
-            if (q.Length == 0) return null;
+            string rawQ = (query ?? "").Trim();
+            if (rawQ.Length == 0) return null;
+            string q = GetAiCacheKey(rawQ);
             lock (AiCacheLock)
             {
                 AiCacheEntry ce;
@@ -444,6 +475,9 @@ namespace TerraLume
             string ddgSrc = "";
             List<string> ddgTopics = new List<string>();
 
+            string sysIso, sysEng, sysNat;
+            GetSystemLanguageInfo(out sysIso, out sysEng, out sysNat);
+            bool sysRu = (sysIso == "ru");
             bool mostlyLatin = IsMostlyLatin(cleanQ);
             bool wantDeep = (webResp != null && webResp.Results != null && webResp.Results.Count > 0
                 && (skipWiki || IsQuestionQuery(q) || isHowTo || isCompare));
@@ -462,23 +496,35 @@ namespace TerraLume
             }
 
             AiPageExtract[] dOut = new AiPageExtract[pick.Count];
-            List<Task> allTasks = new List<Task>();
+            List<Task> dataTasks = new List<Task>();
             Stopwatch aiSw = Stopwatch.StartNew();
 
-            // Запускаем Википедию, DDG и чтение топ-2 страниц ОДНОВРЕМЕННО (в 2–3 раза быстрее!)
+            // Запускаем настоящий ИИ-ответ СРАЗУ параллельно с Википедией и DDG (не ждём 1.2с перед стартом ИИ!)
+            bool llmOk = false;
+            string llmLead = "";
+            string llmSum = "";
+            string llmTitle = "";
+            List<string> llmBullets = null;
+            Task llmTask = Task.Factory.StartNew(delegate
+            {
+                llmOk = TryGenerateRealAiAnswer(q, cleanQ, "", "", webResp, null, sysIso, sysEng, sysNat, out llmLead, out llmSum, out llmTitle, out llmBullets);
+            });
+
+            // Запускаем Википедию (приоритет — системный язык!), DDG и чтение топ-2 страниц ОДНОВРЕМЕННО
             if (!skipWiki && cleanQ.Length > 0)
             {
-                allTasks.Add(Task.Factory.StartNew(delegate
+                dataTasks.Add(Task.Factory.StartNew(delegate
                 {
-                    string firstLang = mostlyLatin ? "en" : "ru";
-                    string secondLang = mostlyLatin ? "ru" : "en";
+                    string firstLang = sysIso;
+                    if (string.IsNullOrEmpty(firstLang) || firstLang.Length != 2) firstLang = mostlyLatin ? "en" : "ru";
+                    string secondLang = firstLang == "en" ? "ru" : "en";
                     FetchWikiOverviewLang(firstLang, cleanQ, out wikiTitle, out wikiText, out wikiUrl, out wikiThumb);
                     if (!string.IsNullOrEmpty(wikiText))
                     {
                         wikiLang = firstLang;
                         wikiDom = firstLang + ".wikipedia.org";
                     }
-                    else if (aiSw.ElapsedMilliseconds < 550)
+                    else if (aiSw.ElapsedMilliseconds < 600 && secondLang != firstLang)
                     {
                         string et, ex, eu, eth;
                         FetchWikiOverviewLang(secondLang, cleanQ, out et, out ex, out eu, out eth);
@@ -493,7 +539,7 @@ namespace TerraLume
                         }
                     }
                 }));
-                allTasks.Add(Task.Factory.StartNew(delegate
+                dataTasks.Add(Task.Factory.StartNew(delegate
                 {
                     FetchDdgInstantAnswer(cleanQ, out ddgHeading, out ddgText, out ddgSrc, out ddgUrl, out ddgTopics);
                 }));
@@ -502,14 +548,20 @@ namespace TerraLume
             {
                 int ci = i;
                 SearchResult sr = pick[ci];
-                allTasks.Add(Task.Factory.StartNew(delegate
+                dataTasks.Add(Task.Factory.StartNew(delegate
                 {
                     dOut[ci] = FetchReadablePageExtract(sr.Url, sr.Domain, sr.Title);
                 }));
             }
-            if (allTasks.Count > 0)
+            if (dataTasks.Count > 0)
             {
-                try { Task.WaitAll(allTasks.ToArray(), 1200); } catch { }
+                try { Task.WaitAll(dataTasks.ToArray(), 950); } catch { }
+            }
+            // Ждём ИИ-ответ не дольше ~2.6с суммарно (обычно отвечает за 0.4–2.0с!)
+            int remainMs = Math.Max(0, 2600 - (int)aiSw.ElapsedMilliseconds);
+            if (!llmTask.IsCompleted && remainMs > 0)
+            {
+                try { llmTask.Wait(remainMs); } catch { }
             }
 
             List<AiPageExtract> deepPages = new List<AiPageExtract>();
@@ -548,7 +600,68 @@ namespace TerraLume
             HashSet<string> seenSent = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string lead = "";
             string summary = "";
-            string badge = "Обзор от ИИ";
+            string badge = sysRu ? "Обзор от ИИ" : "AI Overview";
+
+            // 2.5) Настоящий ИИ-ответ уже считался параллельно!
+            if (llmTask.IsCompleted && llmOk && !string.IsNullOrEmpty(llmLead))
+            {
+                List<string> trIn = new List<string>();
+                trIn.Add(llmLead);
+                trIn.Add(llmSum ?? "");
+                string rawTitle = !string.IsNullOrEmpty(llmTitle) ? llmTitle : (sysRu ? "Ключевые факты" : "Key facts");
+                trIn.Add(rawTitle);
+                int bStart = trIn.Count;
+                if (llmBullets != null)
+                {
+                    for (int i = 0; i < llmBullets.Count; i++)
+                        trIn.Add(llmBullets[i]);
+                }
+                int wIdx = -1;
+                if (wikiCard != null && !string.IsNullOrEmpty(wikiCard.Summary))
+                {
+                    wIdx = trIn.Count;
+                    trIn.Add(wikiCard.Summary);
+                }
+                EnsureSystemLangBatch(trIn, sysIso);
+                lead = trIn[0];
+                summary = trIn[1];
+                string fTitle = trIn[2];
+                for (int i = bStart; i < (wIdx >= 0 ? wIdx : trIn.Count); i++)
+                {
+                    if (!string.IsNullOrEmpty(trIn[i])) bullets.Add(trIn[i]);
+                }
+                if (wIdx >= 0 && wikiCard != null) wikiCard.Summary = trIn[wIdx];
+                if (!string.IsNullOrEmpty(wikiUrl))
+                {
+                    sources.Add(new AiOverviewSource { Domain = wikiDom, Url = wikiUrl, Title = string.IsNullOrEmpty(wikiTitle) ? (sysRu ? "Википедия" : "Wikipedia") : wikiTitle });
+                    seenDom.Add(wikiDom);
+                }
+                if (webResp != null && webResp.Results != null)
+                {
+                    for (int i = 0; i < webResp.Results.Count && sources.Count < 6; i++)
+                    {
+                        SearchResult sr = webResp.Results[i];
+                        if (sr == null || string.IsNullOrEmpty(sr.Url)) continue;
+                        string dom = string.IsNullOrEmpty(sr.Domain) ? FaviconResolver.GetDomain(sr.Url) : sr.Domain;
+                        if (!IsAdDomain(dom) && !string.IsNullOrEmpty(dom) && seenDom.Add(dom))
+                            sources.Add(new AiOverviewSource { Domain = dom, Url = sr.Url, Title = sr.Title ?? dom });
+                    }
+                }
+                AiOverviewResponse llmResp = new AiOverviewResponse
+                {
+                    Query = q,
+                    Lead = lead,
+                    Summary = summary,
+                    BulletsTitle = fTitle,
+                    Bullets = bullets,
+                    Details = details,
+                    Sources = sources,
+                    Wiki = wikiCard,
+                    Badge = sysRu ? "Обзор от ИИ" : "AI Overview"
+                };
+                SaveAiCache(q, llmResp);
+                return llmResp;
+            }
 
             if (!string.IsNullOrEmpty(wikiText))
             {
@@ -745,16 +858,47 @@ namespace TerraLume
                 }
             }
 
+            if (string.IsNullOrEmpty(lead) && bullets.Count > 0)
+            {
+                lead = bullets[0];
+                bullets.RemoveAt(0);
+            }
+            if (string.IsNullOrEmpty(lead) && details.Count > 0)
+            {
+                lead = details[0];
+                details.RemoveAt(0);
+            }
             if (string.IsNullOrEmpty(lead) && bullets.Count == 0 && details.Count == 0)
                 return null;
 
-            string bulletsTitle = "Ключевые факты";
-            if (isHowTo && wikiText.Length == 0) bulletsTitle = "Как сделать";
-            else if (isCompare && wikiText.Length == 0) bulletsTitle = "Сравнение и детали";
-            else if (wikiText.Length == 0 && IsQuestionQuery(q)) bulletsTitle = "Главное из ответа";
+            // Гарантируем вывод на системном языке одним быстрым пакетным запросом
+            List<string> fbTr = new List<string>();
+            fbTr.Add(lead ?? "");
+            fbTr.Add(summary ?? "");
+            int fbBStart = fbTr.Count;
+            for (int i = 0; i < bullets.Count; i++) fbTr.Add(bullets[i]);
+            int fbDStart = fbTr.Count;
+            for (int i = 0; i < details.Count; i++) fbTr.Add(details[i]);
+            int fbWIdx = -1;
+            if (wikiCard != null && !string.IsNullOrEmpty(wikiCard.Summary))
+            {
+                fbWIdx = fbTr.Count;
+                fbTr.Add(wikiCard.Summary);
+            }
+            EnsureSystemLangBatch(fbTr, sysIso);
+            lead = fbTr[0];
+            summary = fbTr[1];
+            for (int i = 0; i < bullets.Count; i++) bullets[i] = fbTr[fbBStart + i];
+            for (int i = 0; i < details.Count; i++) details[i] = fbTr[fbDStart + i];
+            if (fbWIdx >= 0 && wikiCard != null) wikiCard.Summary = fbTr[fbWIdx];
+
+            string bulletsTitle = sysRu ? "Ключевые факты" : "Key facts";
+            if (isHowTo && wikiText.Length == 0) bulletsTitle = sysRu ? "Как сделать" : "How to";
+            else if (isCompare && wikiText.Length == 0) bulletsTitle = sysRu ? "Сравнение и детали" : "Comparison & details";
+            else if (wikiText.Length == 0 && IsQuestionQuery(q)) bulletsTitle = sysRu ? "Главное из ответа" : "Key takeaways";
 
             if (wikiText.Length == 0 && deepPages.Count > 0)
-                badge = isHowTo ? "Пошаговый ответ" : "Ответ ИИ";
+                badge = sysRu ? (isHowTo ? "Пошаговый ответ" : "Ответ ИИ") : (isHowTo ? "Step-by-step" : "AI Answer");
 
             AiOverviewResponse outResp = new AiOverviewResponse
             {
@@ -772,10 +916,354 @@ namespace TerraLume
             return outResp;
         }
 
+        private static bool TryGenerateRealAiAnswer(
+            string query, string cleanQ, string wikiTitle, string wikiText,
+            SearchResponse webResp, List<AiPageExtract> deepPages,
+            string sysIso, string sysEng, string sysNat,
+            out string aiLead, out string aiSummary, out string aiTitle, out List<string> aiBullets)
+        {
+            aiLead = "";
+            aiSummary = "";
+            aiTitle = "";
+            aiBullets = new List<string>();
+            if (string.IsNullOrEmpty(query) || query.Trim().Length < 2) return false;
+
+            try
+            {
+                StringBuilder ctx = new StringBuilder();
+                if (!string.IsNullOrEmpty(wikiText))
+                {
+                    string wt = CleanOverviewText(wikiText);
+                    if (wt.Length > 680) wt = wt.Substring(0, 680);
+                    ctx.Append("Wikipedia (").Append(wikiTitle).Append("): ").Append(wt).Append("\n");
+                }
+                if (deepPages != null && deepPages.Count > 0)
+                {
+                    int added = 0;
+                    for (int i = 0; i < deepPages.Count && added < 3; i++)
+                    {
+                        AiPageExtract dp = deepPages[i];
+                        if (dp == null || dp.Items == null) continue;
+                        for (int j = 0; j < dp.Items.Count && added < 3; j++)
+                        {
+                            string t = CleanOverviewText(dp.Items[j].Text);
+                            if (t.Length < 30 || IsBoilerplateSnippet(t) || IsSeoFluff(t)) continue;
+                            if (t.Length > 260) t = t.Substring(0, 260);
+                            ctx.Append("Web fact: ").Append(t).Append("\n");
+                            added++;
+                        }
+                    }
+                }
+                if (webResp != null && webResp.Results != null)
+                {
+                    int sCount = 0;
+                    for (int i = 0; i < webResp.Results.Count && sCount < 4; i++)
+                    {
+                        SearchResult sr = webResp.Results[i];
+                        if (sr == null || string.IsNullOrEmpty(sr.Snippet)) continue;
+                        string dom = string.IsNullOrEmpty(sr.Domain) ? FaviconResolver.GetDomain(sr.Url) : sr.Domain;
+                        if (IsAdDomain(dom)) continue;
+                        string sn = CleanOverviewText(sr.Snippet);
+                        if (sn.Length < 28 || IsBoilerplateSnippet(sn) || IsSeoFluff(sn)) continue;
+                        if (sn.Length > 240) sn = sn.Substring(0, 240);
+                        ctx.Append("Snippet [").Append(dom).Append("]: ").Append(sn).Append("\n");
+                        sCount++;
+                    }
+                }
+
+                string sysPrompt =
+                    "You are the AI Overview engine inside the TerraLume browser. " +
+                    "Actually answer the user's question directly, accurately, clearly, and naturally — no fluff, no greetings, no ads, no typos. " +
+                    "CRITICAL: Write your ENTIRE response strictly in " + sysEng + " (" + sysNat + "), the user's Windows system language, even if the query or snippets are in another language. " +
+                    "Use the provided web context when helpful, ignore promotional spam. " +
+                    "If the question asks how to do something, give clear ordered practical steps in bullets. " +
+                    "Return ONLY valid JSON with no markdown or code fences: " +
+                    "{\"lead\":\"direct concise answer (1-3 sentences)\",\"summary\":\"optional extra helpful sentence or empty string\",\"title\":\"short section title in " + sysEng + "\",\"bullets\":[\"concise fact or step 1\",\"concise fact or step 2\",\"concise fact or step 3\"]}";
+
+                string userPrompt = "User query: " + query;
+                if (ctx.Length > 0)
+                    userPrompt += "\n\nReference context:\n" + ctx.ToString();
+
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["model"] = "openai";
+                payload["messages"] = new object[]
+                {
+                    new Dictionary<string, object> { { "role", "system" }, { "content", sysPrompt } },
+                    new Dictionary<string, object> { { "role", "user" }, { "content", userPrompt } }
+                };
+                byte[] bodyBytes = Encoding.UTF8.GetBytes(jss.Serialize(payload));
+
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://text.pollinations.ai/openai");
+                req.Method = "POST";
+                req.ContentType = "application/json; charset=utf-8";
+                req.UserAgent = "TerraLume/0.3";
+                req.Timeout = 2800;
+                req.ReadWriteTimeout = 2800;
+                req.ContentLength = bodyBytes.Length;
+                using (Stream rs = req.GetRequestStream())
+                    rs.Write(bodyBytes, 0, bodyBytes.Length);
+
+                string respText = "";
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    respText = sr.ReadToEnd();
+
+                if (string.IsNullOrEmpty(respText)) return false;
+
+                Dictionary<string, object> root = jss.Deserialize<Dictionary<string, object>>(respText);
+                string content = "";
+                if (root != null && root.ContainsKey("choices"))
+                {
+                    System.Collections.ArrayList choices = root["choices"] as System.Collections.ArrayList;
+                    if (choices != null && choices.Count > 0)
+                    {
+                        Dictionary<string, object> ch0 = choices[0] as Dictionary<string, object>;
+                        if (ch0 != null && ch0.ContainsKey("message"))
+                        {
+                            Dictionary<string, object> msg = ch0["message"] as Dictionary<string, object>;
+                            if (msg != null && msg.ContainsKey("content") && msg["content"] != null)
+                                content = Convert.ToString(msg["content"]).Trim();
+                        }
+                    }
+                }
+                if (string.IsNullOrEmpty(content)) return false;
+
+                // Срезаем возможные ```json ... ``` обёртки
+                if (content.StartsWith("```"))
+                {
+                    int firstNl = content.IndexOf('\n');
+                    if (firstNl > 0) content = content.Substring(firstNl + 1);
+                    int lastFence = content.LastIndexOf("```");
+                    if (lastFence > 0) content = content.Substring(0, lastFence);
+                    content = content.Trim();
+                }
+
+                // Извлекаем JSON-объект, если вокруг есть лишний текст
+                int jb0 = content.IndexOf('{');
+                int jb1 = content.LastIndexOf('}');
+                if (jb0 >= 0 && jb1 > jb0)
+                {
+                    string jsonSub = content.Substring(jb0, jb1 - jb0 + 1);
+                    Dictionary<string, object> ans = null;
+                    try { ans = jss.Deserialize<Dictionary<string, object>>(jsonSub); } catch { ans = null; }
+                    if (ans != null)
+                    {
+                        object o;
+                        if (ans.TryGetValue("lead", out o) && o != null) aiLead = Convert.ToString(o).Trim();
+                        if (ans.TryGetValue("summary", out o) && o != null) aiSummary = Convert.ToString(o).Trim();
+                        if (ans.TryGetValue("title", out o) && o != null) aiTitle = Convert.ToString(o).Trim();
+                        if (ans.TryGetValue("bullets", out o) && o is System.Collections.ArrayList)
+                        {
+                            System.Collections.ArrayList bl = (System.Collections.ArrayList)o;
+                            for (int i = 0; i < bl.Count && aiBullets.Count < 6; i++)
+                            {
+                                string it = bl[i] != null ? Convert.ToString(bl[i]).Trim() : "";
+                                if (it.Length >= 8) aiBullets.Add(it);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    // Простой fallback, если модель ответила чистым текстом
+                    aiLead = TrimOverviewSentence(CleanOverviewText(content), 420);
+                }
+
+                if (string.IsNullOrEmpty(aiLead) || aiLead.Length < 18) return false;
+                aiLead = CleanBulletPrefix(aiLead);
+                aiSummary = CleanBulletPrefix(aiSummary);
+                aiTitle = CleanBulletPrefix(aiTitle);
+                if (!IsCleanLlmText(aiLead, sysIso)) return false;
+                if (!string.IsNullOrEmpty(aiSummary) && !IsCleanLlmText(aiSummary, sysIso)) aiSummary = "";
+                if (!string.IsNullOrEmpty(aiTitle) && !IsCleanLlmText(aiTitle, sysIso)) aiTitle = "";
+                List<string> goodBullets = new List<string>();
+                for (int i = 0; i < aiBullets.Count; i++)
+                {
+                    string cb = CleanBulletPrefix(aiBullets[i]);
+                    if (cb.Length >= 8 && IsCleanLlmText(cb, sysIso))
+                        goodBullets.Add(cb);
+                }
+                aiBullets = goodBullets;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string CleanBulletPrefix(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            s = s.Trim();
+            while (s.Length > 0 && (s[0] == '.' || s[0] == '-' || s[0] == '•' || s[0] == '*' || s[0] == '—' || s[0] == ' '))
+                s = s.Substring(1).TrimStart();
+            return s;
+        }
+
+        private static bool HasCjk(string s)
+        {
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if ((c >= '\u4E00' && c <= '\u9FFF') ||
+                    (c >= '\u3040' && c <= '\u30FF') ||
+                    (c >= '\uAC00' && c <= '\uD7AF'))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool HasMixedCyrLatWord(string s)
+        {
+            bool hasC = false, hasL = false;
+            for (int i = 0; i <= s.Length; i++)
+            {
+                char c = i < s.Length ? s[i] : ' ';
+                bool isLetter = char.IsLetter(c);
+                if (isLetter)
+                {
+                    if (c >= '\u0400' && c <= '\u04FF') hasC = true;
+                    else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) hasL = true;
+                }
+                else
+                {
+                    if (hasC && hasL) return true;
+                    hasC = false;
+                    hasL = false;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsCleanLlmText(string s, string sysIso)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            string low = s.ToLowerInvariant();
+            if (low.Contains("payment required") || low.Contains("rate limit") ||
+                low.Contains("service unavailable") || low.Contains("as an ai") ||
+                low.Contains("i cannot answer"))
+                return false;
+            if (sysIso != "zh" && sysIso != "ja" && sysIso != "ko" && HasCjk(s))
+                return false;
+            if (HasMixedCyrLatWord(s))
+                return false;
+            return true;
+        }
+
+        private static bool NeedsSystemTranslation(string text, string sysIso)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(sysIso) || sysIso.Length != 2) return false;
+            int cyr = 0, lat = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c >= '\u0400' && c <= '\u04FF') cyr++;
+                else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) lat++;
+            }
+            int tot = cyr + lat;
+            if (tot < 10) return false;
+            bool sysCyr = (sysIso == "ru" || sysIso == "uk" || sysIso == "be" || sysIso == "bg" || sysIso == "kk");
+            if (sysCyr && lat > cyr * 2) return true;
+            if (!sysCyr && sysIso == "en" && cyr > lat * 2) return true;
+            return false;
+        }
+
+        private static void EnsureSystemLangBatch(List<string> items, string sysIso)
+        {
+            if (items == null || items.Count == 0 || string.IsNullOrEmpty(sysIso)) return;
+            List<int> idxs = new List<int>();
+            StringBuilder joined = new StringBuilder();
+            for (int i = 0; i < items.Count; i++)
+            {
+                string s = items[i];
+                if (string.IsNullOrEmpty(s) || !NeedsSystemTranslation(s, sysIso)) continue;
+                if (joined.Length > 0) joined.Append("\n<<<TL>>>\n");
+                joined.Append(s);
+                idxs.Add(i);
+            }
+            if (idxs.Count == 0) return;
+            string trAll = TranslateTextGtx(joined.ToString(), sysIso);
+            if (string.IsNullOrEmpty(trAll)) return;
+            if (idxs.Count == 1)
+            {
+                items[idxs[0]] = trAll.Trim();
+                return;
+            }
+            string[] parts = trAll.Split(new string[] { "<<<TL>>>" }, StringSplitOptions.None);
+            if (parts.Length == idxs.Count)
+            {
+                for (int i = 0; i < idxs.Count; i++)
+                {
+                    string pt = (parts[i] ?? "").Trim();
+                    if (pt.Length > 0) items[idxs[i]] = pt;
+                }
+            }
+            else
+            {
+                // Запасной параллельный перевод по частям (всё равно в разы быстрее последовательного!)
+                Task[] ts = new Task[idxs.Count];
+                for (int i = 0; i < idxs.Count; i++)
+                {
+                    int ci = idxs[i];
+                    ts[i] = Task.Factory.StartNew(delegate { items[ci] = EnsureSystemLang(items[ci], sysIso); });
+                }
+                try { Task.WaitAll(ts, 2200); } catch { }
+            }
+        }
+
+        private static string EnsureSystemLang(string text, string sysIso)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            if (!NeedsSystemTranslation(text, sysIso)) return text;
+            string tr = TranslateTextGtx(text, sysIso);
+            return string.IsNullOrEmpty(tr) ? text : tr;
+        }
+
+        private static string TranslateTextGtx(string text, string targetIso)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(targetIso)) return "";
+            try
+            {
+                if (text.Length > 2200) text = text.Substring(0, 2200);
+                string url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl="
+                    + Uri.EscapeDataString(targetIso) + "&dt=t&q=" + Uri.EscapeDataString(text);
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "GET";
+                req.UserAgent = "Mozilla/5.0";
+                req.Timeout = 2200;
+                req.ReadWriteTimeout = 2200;
+                string body;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    body = sr.ReadToEnd();
+                if (string.IsNullOrEmpty(body)) return "";
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+                object parsed = jss.DeserializeObject(body);
+                object[] root = parsed as object[];
+                if (root == null || root.Length == 0) return "";
+                object[] segs = root[0] as object[];
+                if (segs == null) return "";
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < segs.Length; i++)
+                {
+                    object[] pair = segs[i] as object[];
+                    if (pair != null && pair.Length > 0 && pair[0] != null)
+                        sb.Append(Convert.ToString(pair[0]));
+                }
+                return sb.ToString().Trim();
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
         private static void SaveAiCache(string query, AiOverviewResponse resp)
         {
-            string key = (query ?? "").Trim().ToLowerInvariant();
-            if (key.Length == 0 || resp == null) return;
+            string key = GetAiCacheKey(query);
+            if (string.IsNullOrEmpty(query) || resp == null) return;
             lock (AiCacheLock)
             {
                 if (AiCache.Count >= 64) AiCache.Clear();
@@ -1479,6 +1967,8 @@ namespace TerraLume
         private static bool IsSeoFluff(string s)
         {
             string l = (s ?? "").ToLowerInvariant();
+            if (l.Contains("карте «мир»") || l.Contains("кэшбэк") || l.Contains("промокод") || l.Contains("акции и скидки") || l.Contains("выбирайте выгодные покупки"))
+                return true;
             for (int i = 0; i < SeoFluffMarkers.Length; i++)
                 if (l.Contains(SeoFluffMarkers[i])) return true;
             return false;
@@ -1959,7 +2449,10 @@ namespace TerraLume
                 sb.Append("<p class=\"ai-sum\">").Append(Esc(ai.Summary)).Append("</p>");
             if (ai.Bullets != null && ai.Bullets.Count > 0)
             {
-                string secTitle = string.IsNullOrEmpty(ai.BulletsTitle) ? "Ключевые факты" : ai.BulletsTitle;
+                string iso, eng, nat;
+                GetSystemLanguageInfo(out iso, out eng, out nat);
+                string defSec = iso == "ru" ? "Ключевые факты" : "Key facts";
+                string secTitle = string.IsNullOrEmpty(ai.BulletsTitle) ? defSec : ai.BulletsTitle;
                 sb.Append("<div class=\"ai-sec\">").Append(Esc(secTitle)).Append("</div><ul class=\"ai-list\">");
                 for (int i = 0; i < ai.Bullets.Count; i++)
                     sb.Append("<li>").Append(Esc(ai.Bullets[i])).Append("</li>");
@@ -1967,7 +2460,10 @@ namespace TerraLume
             }
             if (ai.Details != null && ai.Details.Count > 0)
             {
-                sb.Append("<div class=\"ai-sec\">Из источников</div><ul class=\"ai-list ai-list-sub\">");
+                string iso2, eng2, nat2;
+                GetSystemLanguageInfo(out iso2, out eng2, out nat2);
+                string detTitle = iso2 == "ru" ? "Из источников" : "From sources";
+                sb.Append("<div class=\"ai-sec\">").Append(Esc(detTitle)).Append("</div><ul class=\"ai-list ai-list-sub\">");
                 for (int i = 0; i < ai.Details.Count; i++)
                     sb.Append("<li>").Append(Esc(ai.Details[i])).Append("</li>");
                 sb.Append("</ul>");
@@ -4720,7 +5216,7 @@ namespace TerraLume
             bool openGeneral = !openCustom && !openBinds;
             string initSecStr = openBinds ? "binds" : (openCustom ? "custom" : "general");
             string cTab = string.IsNullOrEmpty(initialCustomTab) ? "themes" : initialCustomTab.ToLowerInvariant();
-            if (cTab != "themes" && cTab != "colors" && cTab != "bg" && cTab != "clock" && cTab != "widgets") cTab = "themes";
+            if (cTab != "themes" && cTab != "colors" && cTab != "bg" && cTab != "clock" && cTab != "widgets" && cTab != "music") cTab = "themes";
 
             string bg = !string.IsNullOrEmpty(customBg) ? customBg : (dark ? "#202124" : "#FFFFFF");
             string sideBg = dark ? "rgba(0,0,0,0.22)" : "#F8F9FA";
@@ -4985,6 +5481,7 @@ namespace TerraLume
                 + "<button type=\"button\" class=\"tab" + (cTab == "bg" ? " active" : "") + "\" data-t=\"bg\" onclick=\"showCTab('bg')\">Фон и обои</button>"
                 + "<button type=\"button\" class=\"tab" + (cTab == "clock" ? " active" : "") + "\" data-t=\"clock\" onclick=\"showCTab('clock')\">Часы и текст</button>"
                 + "<button type=\"button\" class=\"tab" + (cTab == "widgets" ? " active" : "") + "\" data-t=\"widgets\" onclick=\"showCTab('widgets')\">Ярлыки и блоки</button>"
+                + "<button type=\"button\" class=\"tab" + (cTab == "music" ? " active" : "") + "\" data-t=\"music\" onclick=\"showCTab('music')\">Фоновая музыка</button>"
                 + "</div>"
                 // 1. Темы
                 + "<div class=\"cpane" + (cTab == "themes" ? " active" : "") + "\" id=\"cp-themes\">"
@@ -5168,6 +5665,18 @@ namespace TerraLume
                 + "<div class=\"row\"><div><div class=\"row-title\">Левая панель ИИ</div><div class=\"row-desc\">Боковые кнопки Gemini, DeepSeek, ChatGPT, Perplexity</div></div>"
                 + "<label class=\"switch\"><input type=\"checkbox\"" + (showAiRail ? " checked" : "") + " onchange=\"setOpt('show_ai_rail',this.checked)\"><span class=\"slider\"></span></label></div>"
                 + "</div></div>"
+                // 6. Фоновая музыка (20 процедурных эмбиент-треков)
+                + "<div class=\"cpane" + (cTab == "music" ? " active" : "") + "\" id=\"cp-music\"><div class=\"card\">"
+                + "<div class=\"row\"><div><div class=\"row-title\">Фоновая музыка</div><div class=\"row-desc\">"
+                + (cfg.BgMusicEnabled ? ("Сейчас играет: " + Esc(BgMusicCatalog.Get(cfg.BgMusicTrack).Title)) : "20 расслабляющих звуковых атмосфер прямо в браузере")
+                + "</div></div>"
+                + "<label class=\"switch\"><input type=\"checkbox\"" + (cfg.BgMusicEnabled ? " checked" : "") + " onchange=\"setOpt('bg_music_enabled',this.checked)\"><span class=\"slider\"></span></label></div>"
+                + "<div class=\"row\"><div><div class=\"row-title\">Громкость</div><div class=\"row-desc\">Регулируется плавно в реальном времени</div></div>"
+                + "<div class=\"rng-wrap\"><input type=\"range\" class=\"rng\" min=\"0\" max=\"100\" step=\"1\" value=\"" + cfg.BgMusicVolume + "\" oninput=\"document.getElementById('bgmV').textContent=this.value+'%';setOpt('bg_music_volume',parseInt(this.value));\"><span class=\"rng-v\" id=\"bgmV\">" + cfg.BgMusicVolume + "%</span></div></div>"
+                + "<div class=\"row\"><div class=\"wp-hd\"><div><div class=\"row-title\">Выберите атмосферу</div><div class=\"row-desc\">20 треков · играет на всех вкладках без интернета</div></div>"
+                + "<button type=\"button\" class=\"wp-off" + (!cfg.BgMusicEnabled ? " on" : "") + "\" onclick=\"setOpt('bg_music_enabled',false)\">Выкл</button></div>"
+                + BgMusicCatalog.RenderGridHtml(cfg.BgMusicTrack, cfg.BgMusicEnabled)
+                + "</div></div></div>"
                 + "</div>"
                 // Полноэкранный живой предпросмотр главной справа
                 + "<div class=\"preview\" id=\"pv\">"

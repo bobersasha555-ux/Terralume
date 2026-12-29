@@ -2,7 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.IO;
+using System.Text;
 using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
 
 namespace TerraLume
 {
@@ -18,6 +21,8 @@ namespace TerraLume
             "adservice.google.ru",
             "pagead2.googlesyndication.com",
             "tpc.googlesyndication.com",
+            "imasdk.googleapis.com",
+            "ads.youtube.com",
             "imasdk.googleapis.com",
 
             // Yandex Ads / RTB / AdFox
@@ -120,13 +125,64 @@ namespace TerraLume
             "infolinks.com"
         };
 
+        private static readonly byte[] EmptyJsonBytes = Encoding.UTF8.GetBytes("{}");
+        private static readonly byte[] EmptyJsBytes = Encoding.UTF8.GetBytes("/*tl*/");
+        private static readonly byte[] EmptyCssBytes = new byte[0];
+        // 1x1 прозрачный GIF (43 байта), чтобы не ломать верстку и не вызывать ретраи картинок
+        private static readonly byte[] PixelGifBytes = new byte[]
+        {
+            0x47,0x49,0x46,0x38,0x39,0x61,0x01,0x00,0x01,0x00,0x80,0x00,0x00,
+            0x00,0x00,0x00,0xFF,0xFF,0xFF,0x21,0xF9,0x04,0x01,0x00,0x00,0x00,
+            0x00,0x2C,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00,0x02,0x02,
+            0x44,0x01,0x00,0x3B
+        };
+
+        // Ранний скрипт (document-start): вырезает рекламные блоки из ответа плеера YouTube ДО начала загрузки видео.
+        // Видео стартует сразу, без буферизации рекламы и чёрного экрана ожидания.
+        public const string YouTubeEarlyScript =
+            "(function(){try{" +
+            "var h=(location.hostname||'').toLowerCase();" +
+            "if(h!=='youtube.com'&&h.slice(-12)!=='.youtube.com')return;" +
+            "if(window.__tlYtEarlyOn)return;window.__tlYtEarlyOn=true;" +
+            "var report=function(n){try{if(n>0&&window.chrome&&window.chrome.webview)window.chrome.webview.postMessage(JSON.stringify({action:'tl_ad_hidden',count:n}));}catch(e){}};" +
+            "var adKeys=['adPlacements','playerAds','adSlots','adBreakHeartbeatParams','adBreakParams','adSafetyReason'];" +
+            "var cleanObj=function(o){" +
+            "if(!o||typeof o!=='object')return 0;" +
+            "var removed=0;" +
+            "for(var i=0;i<adKeys.length;i++){var k=adKeys[i];if(o[k]!==undefined){if(Array.isArray(o[k]))removed+=Math.max(1,o[k].length);else removed++;try{delete o[k];}catch(e){o[k]=undefined;}}}" +
+            "if(o.playerResponse&&typeof o.playerResponse==='object')removed+=cleanObj(o.playerResponse);" +
+            "return removed;};" +
+            "var _ytpr=undefined;" +
+            "try{if(window.ytInitialPlayerResponse){var r0=cleanObj(window.ytInitialPlayerResponse);if(r0>0)report(r0);_ytpr=window.ytInitialPlayerResponse;}" +
+            "Object.defineProperty(window,'ytInitialPlayerResponse',{configurable:true,enumerable:true," +
+            "get:function(){return _ytpr;}," +
+            "set:function(v){if(!window.__tlAbOff&&v&&typeof v==='object'){var r=cleanObj(v);if(r>0)report(r);}_ytpr=v;}});}catch(e){}" +
+            "var origParse=JSON.parse;" +
+            "JSON.parse=function(text,reviver){" +
+            "var val=origParse.call(this,text,reviver);" +
+            "if(!window.__tlAbOff&&typeof text==='string'&&text.length>40&&(text.indexOf('\"adPlacements\"')>=0||text.indexOf('\"playerAds\"')>=0||text.indexOf('\"adSlots\"')>=0||text.indexOf('\"adBreakHeartbeatParams\"')>=0)){" +
+            "try{var rn=cleanObj(val);if(rn>0)report(rn);}catch(e){}}" +
+            "return val;};" +
+            "if(window.fetch){var origFetch=window.fetch;" +
+            "window.fetch=function(input,init){" +
+            "if(window.__tlAbOff)return origFetch.apply(this,arguments);" +
+            "var u='';try{u=typeof input==='string'?input:(input&&input.url?input.url:'');}catch(e){}" +
+            "if(u&&(u.indexOf('/youtubei/v1/player/ad_break')>=0||u.indexOf('/get_midroll_info')>=0)){" +
+            "report(1);try{return Promise.resolve(new Response('{}',{status:200,headers:{'Content-Type':'application/json; charset=UTF-8'}}));}catch(e){}}" +
+            "if(u&&u.indexOf('/youtubei/v1/player')>=0&&u.indexOf('/ad_break')<0){" +
+            "return origFetch.apply(this,arguments).then(function(res){" +
+            "try{if(!res||!res.ok)return res;var ct=(res.headers&&res.headers.get('content-type'))||'';if(ct.indexOf('json')<0)return res;" +
+            "return res.clone().json().then(function(data){var r=cleanObj(data);if(r>0){report(r);return new Response(JSON.stringify(data),{status:res.status,statusText:res.statusText,headers:{'Content-Type':'application/json; charset=UTF-8'}});}return res;}).catch(function(){return res;});}catch(e){return res;}});}" +
+            "return origFetch.apply(this,arguments);};}" +
+            "}catch(e){}})();";
+
         public const string CosmeticScript =
             "(function(){try{" +
             "var css='ins.adsbygoogle,.adsbygoogle,[id^=\"yandex_rtb_\"],[class*=\"ya-rtb\"],[id^=\"adfox_\"],[id^=\"google_ads_\"],[data-ad-slot],[data-ad-client],iframe[src*=\"doubleclick.net\"],iframe[src*=\"googlesyndication.com\"],iframe[src*=\"an.yandex.ru\"],iframe[src*=\"yabs.yandex.ru\"],iframe[src*=\"adfox.ru\"]{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;pointer-events:none!important}';" +
             "var h=(location.hostname||'').toLowerCase();" +
             "var isYt=(h==='youtube.com'||h.slice(-12)==='.youtube.com');" +
             "if(isYt){" +
-            "css+='ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-statement-banner-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-video-renderer,ytd-display-ad-renderer,ytd-compact-promoted-video-renderer,ytd-action-companion-ad-renderer,ytd-video-masthead-ad-v3-renderer,ytd-primetime-promo-renderer,ytd-brand-video-shelf-renderer,ytd-mealbar-promo-renderer,ad-slot-renderer,feed-ad-metadata-view-model,ad-badge-view-model,ytd-ad-inline-playback-meta-block-renderer,#masthead-ad,#player-ads,.ytp-ad-module,.ytp-ad-overlay-container,.ytp-ad-text-overlay,.video-ads,ytd-engagement-panel-section-list-renderer[target-id=\"engagement-panel-ads\"],ytd-rich-item-renderer:has(ytd-ad-slot-renderer),ytd-rich-item-renderer:has(ytd-in-feed-ad-layout-renderer),ytd-rich-item-renderer:has(ad-badge-view-model),ytd-rich-item-renderer:has(feed-ad-metadata-view-model),ytd-rich-item-renderer:has(.badge-style-type-ad),ytd-rich-item-renderer:has(ytd-ad-inline-playback-meta-block-renderer),ytd-rich-item-renderer:has([aria-label=\"Реклама\"]),ytd-rich-item-renderer:has([aria-label=\"Sponsored\"]),ytd-rich-section-renderer:has(ytd-statement-banner-renderer),ytd-rich-section-renderer:has(ytd-brand-video-shelf-renderer),ytd-rich-section-renderer:has(ytd-ad-slot-renderer),ytd-reel-video-renderer:has(ytd-ad-slot-renderer){display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;margin:0!important;padding:0!important}';" +
+            "css+='ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-banner-promo-renderer,ytd-statement-banner-renderer,ytd-promoted-sparkles-web-renderer,ytd-promoted-video-renderer,ytd-display-ad-renderer,ytd-compact-promoted-video-renderer,ytd-action-companion-ad-renderer,ytd-video-masthead-ad-v3-renderer,ytd-primetime-promo-renderer,ytd-brand-video-shelf-renderer,ytd-mealbar-promo-renderer,ad-slot-renderer,feed-ad-metadata-view-model,ad-badge-view-model,ytd-ad-inline-playback-meta-block-renderer,#masthead-ad,#player-ads,.ytp-ad-module,.ytp-ad-overlay-container,.ytp-ad-text-overlay,.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout,.video-ads,ytd-engagement-panel-section-list-renderer[target-id=\"engagement-panel-ads\"],ytd-rich-item-renderer:has(ytd-ad-slot-renderer),ytd-rich-item-renderer:has(ytd-in-feed-ad-layout-renderer),ytd-rich-item-renderer:has(ad-badge-view-model),ytd-rich-item-renderer:has(feed-ad-metadata-view-model),ytd-rich-item-renderer:has(.badge-style-type-ad),ytd-rich-item-renderer:has(ytd-ad-inline-playback-meta-block-renderer),ytd-rich-item-renderer:has([aria-label=\"Реклама\"]),ytd-rich-item-renderer:has([aria-label=\"Sponsored\"]),ytd-rich-section-renderer:has(ytd-statement-banner-renderer),ytd-rich-section-renderer:has(ytd-brand-video-shelf-renderer),ytd-rich-section-renderer:has(ytd-ad-slot-renderer),ytd-reel-video-renderer:has(ytd-ad-slot-renderer),ytd-reel-video-renderer:has(ad-slot-renderer){display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;margin:0!important;padding:0!important}';" +
             "}" +
             "var st=document.getElementById('tl-adblock-css');" +
             "if(!st){st=document.createElement('style');st.id='tl-adblock-css';(document.head||document.documentElement).appendChild(st);}" +
@@ -135,30 +191,110 @@ namespace TerraLume
             "window.__tlAbYtRunning=true;" +
             "var report=function(n){try{if(n>0&&window.chrome&&window.chrome.webview)window.chrome.webview.postMessage(JSON.stringify({action:'tl_ad_hidden',count:n}));}catch(e){}};" +
             "var isAdText=function(el){var bs=el.querySelectorAll('span,div.badge,yt-formatted-string');for(var i=0;i<bs.length;i++){if(bs[i].children.length>0)continue;var t=(bs[i].textContent||'').trim();if(t==='Реклама'||t==='Sponsored'||t==='Реклама ·'||t.indexOf('Реклама · ')===0||t.indexOf('Sponsored · ')===0)return true;}return false;};" +
-            "var sweep=function(){" +
-            "var hidden=0;" +
-            "var cards=document.querySelectorAll('ytd-rich-item-renderer,ytd-video-renderer,ytd-compact-video-renderer,ytd-grid-video-renderer');" +
-            "for(var i=0;i<cards.length;i++){var c=cards[i];if(c.getAttribute('data-tl-ab')==='1')continue;" +
-            "var bad=!!(c.querySelector('ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ad-badge-view-model,feed-ad-metadata-view-model,.badge-style-type-ad,ytd-ad-inline-playback-meta-block-renderer,[aria-label=\"Реклама\"],[aria-label=\"Sponsored\"]'));" +
-            "if(!bad)bad=isAdText(c);" +
-            "if(bad){c.setAttribute('data-tl-ab','1');c.style.setProperty('display','none','important');hidden++;}}" +
-            "var slots=document.querySelectorAll('ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ytd-promoted-sparkles-web-renderer,ytd-display-ad-renderer,ytd-banner-promo-renderer,ytd-statement-banner-renderer,#masthead-ad');" +
-            "for(var j=0;j<slots.length;j++){var s=slots[j];if(s.getAttribute('data-tl-ab')==='1')continue;s.setAttribute('data-tl-ab','1');s.style.setProperty('display','none','important');hidden++;}" +
-            "if(hidden>0)report(hidden);" +
-            "var pl=document.querySelector('#movie_player,.html5-video-player');" +
-            "if(pl){var adOn=pl.classList.contains('ad-showing')||pl.classList.contains('ad-interrupting');" +
+            "var adOnNow=false;" +
+            "var checkPlayer=function(){" +
+            "if(window.__tlAbOff)return;" +
+            "var pl=document.getElementById('movie_player')||document.querySelector('.html5-video-player');" +
+            "if(!pl)return;" +
+            "var adOn=pl.classList.contains('ad-showing')||pl.classList.contains('ad-interrupting');" +
+            "adOnNow=adOn;" +
             "var v=pl.querySelector('video');" +
             "if(adOn){" +
-            "var sk=pl.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-ad-skip-button-text');" +
+            "var sk=pl.querySelector('.ytp-skip-ad-button,.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-ad-skip-button-text,.ytp-skip-ad-button__text');" +
             "if(sk){try{sk.click();}catch(e){}}" +
-            "if(v){if(!window.__tlAdMuted){window.__tlAdWasMuted=v.muted;window.__tlAdMuted=true;}v.muted=true;if(isFinite(v.duration)&&v.duration>0.5&&v.currentTime<v.duration-0.2){v.currentTime=v.duration;report(1);}}" +
-            "}else if(window.__tlAdMuted&&v){v.muted=!!window.__tlAdWasMuted;window.__tlAdMuted=false;}}" +
+            "if(v){if(!window.__tlAdMuted){window.__tlAdWasMuted=v.muted;window.__tlAdMuted=true;}v.muted=true;" +
+            "if(isFinite(v.duration)&&v.duration>0.3){if(v.currentTime<v.duration-0.15){v.currentTime=v.duration;report(1);}}" +
+            "else{try{v.playbackRate=16;}catch(e){}if(!v.__tlAdMeta){v.__tlAdMeta=true;v.addEventListener('loadedmetadata',function(){v.__tlAdMeta=false;if(adOnNow&&isFinite(v.duration)&&v.duration>0.3){try{v.currentTime=v.duration;report(1);}catch(e){}}},{once:true});}}}" +
+            "}else if(window.__tlAdMuted&&v){v.muted=!!window.__tlAdWasMuted;window.__tlAdMuted=false;try{if(v.playbackRate>2)v.playbackRate=1;}catch(e){}}" +
             "};" +
-            "sweep();" +
-            "setInterval(sweep,450);" +
-            "var pend=false;try{new MutationObserver(function(){if(pend)return;pend=true;setTimeout(function(){pend=false;sweep();},180);}).observe(document.documentElement,{childList:true,subtree:true});}catch(e){}" +
+            "var sweepFeed=function(){" +
+            "if(window.__tlAbOff||adOnNow)return;" +
+            "var hidden=0;" +
+            "var cards=document.querySelectorAll('ytd-rich-item-renderer:not([data-tl-ab]),ytd-video-renderer:not([data-tl-ab]),ytd-compact-video-renderer:not([data-tl-ab]),ytd-grid-video-renderer:not([data-tl-ab])');" +
+            "for(var i=0;i<cards.length;i++){var c=cards[i];" +
+            "var bad=!!(c.querySelector('ytd-ad-slot-renderer,ytd-in-feed-ad-layout-renderer,ad-badge-view-model,feed-ad-metadata-view-model,.badge-style-type-ad,ytd-ad-inline-playback-meta-block-renderer,[aria-label=\"Реклама\"],[aria-label=\"Sponsored\"]'));" +
+            "if(!bad)bad=isAdText(c);" +
+            "if(bad){c.setAttribute('data-tl-ab','1');c.style.setProperty('display','none','important');hidden++;}" +
+            "else{c.setAttribute('data-tl-ab','0');}}" +
+            "var slots=document.querySelectorAll('ytd-ad-slot-renderer:not([data-tl-ab]),ytd-in-feed-ad-layout-renderer:not([data-tl-ab]),ytd-promoted-sparkles-web-renderer:not([data-tl-ab]),ytd-display-ad-renderer:not([data-tl-ab]),ytd-banner-promo-renderer:not([data-tl-ab]),ytd-statement-banner-renderer:not([data-tl-ab]),#masthead-ad:not([data-tl-ab])');" +
+            "for(var j=0;j<slots.length;j++){var s=slots[j];s.setAttribute('data-tl-ab','1');s.style.setProperty('display','none','important');hidden++;}" +
+            "if(hidden>0)report(hidden);" +
+            "};" +
+            "var obsPl=null,obsEl=null;" +
+            "var attachPlayer=function(){" +
+            "var pl=document.getElementById('movie_player')||document.querySelector('.html5-video-player');" +
+            "if(pl&&pl!==obsEl){if(obsPl){try{obsPl.disconnect();}catch(e){}}obsEl=pl;" +
+            "try{obsPl=new MutationObserver(checkPlayer);obsPl.observe(pl,{attributes:true,attributeFilter:['class']});}catch(e){}" +
+            "checkPlayer();}" +
+            "};" +
+            "attachPlayer();sweepFeed();" +
+            "var pend=false;try{new MutationObserver(function(muts){" +
+            "if(pend)return;var hasAdd=false;for(var i=0;i<muts.length;i++){if(muts[i].addedNodes&&muts[i].addedNodes.length>0){hasAdd=true;break;}}" +
+            "if(!hasAdd)return;pend=true;setTimeout(function(){pend=false;attachPlayer();sweepFeed();},600);" +
+            "}).observe(document.body||document.documentElement,{childList:true,subtree:true});}catch(e){}" +
+            "setInterval(function(){attachPlayer();if(adOnNow)checkPlayer();},2000);" +
             "}" +
             "}catch(e){}})();";
+
+        // Быстрый обход (без Uri-аллокаций и блокировок) для потокового видео, картинок YouTube и шрифтов
+        public static bool IsFastBypassUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return true;
+            if (url.IndexOf(".googlevideo.com/", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (url.IndexOf(".ytimg.com/", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (url.IndexOf(".ggpht.com/", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (url.IndexOf(".googleusercontent.com/", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (url.IndexOf("fonts.gstatic.com/", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (url.IndexOf("fonts.googleapis.com/", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (url.IndexOf("/api/stats/playback", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (url.IndexOf("/api/stats/watchtime", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (url.IndexOf("/api/stats/qoe", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (url.IndexOf("/api/stats/atr", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        // Возвращает корректный по MIME пустой/минимальный ответ, чтобы плеер YouTube не зависал в ожидании таймаута
+        public static CoreWebView2WebResourceResponse BuildBlockedResponse(
+            CoreWebView2Environment env,
+            CoreWebView2WebResourceContext ctx,
+            string uri)
+        {
+            string low = (uri ?? "").ToLowerInvariant();
+            if (ctx == CoreWebView2WebResourceContext.Ping ||
+                low.Contains("/api/stats/ads") ||
+                low.Contains("/ptracking"))
+            {
+                return env.CreateWebResourceResponse(null, 204, "No Content", "");
+            }
+            if (low.Contains("/youtubei/v1/player/ad_break") ||
+                low.Contains("/get_midroll_info") ||
+                low.Contains("/youtubei/") ||
+                low.Contains(".json"))
+            {
+                return env.CreateWebResourceResponse(
+                    new MemoryStream(EmptyJsonBytes, false), 200, "OK",
+                    "Content-Type: application/json; charset=utf-8");
+            }
+            if (ctx == CoreWebView2WebResourceContext.Script)
+            {
+                return env.CreateWebResourceResponse(
+                    new MemoryStream(EmptyJsBytes, false), 200, "OK",
+                    "Content-Type: application/javascript; charset=utf-8");
+            }
+            if (ctx == CoreWebView2WebResourceContext.Image)
+            {
+                return env.CreateWebResourceResponse(
+                    new MemoryStream(PixelGifBytes, false), 200, "OK",
+                    "Content-Type: image/gif");
+            }
+            if (ctx == CoreWebView2WebResourceContext.Stylesheet)
+            {
+                return env.CreateWebResourceResponse(
+                    new MemoryStream(EmptyCssBytes, false), 200, "OK",
+                    "Content-Type: text/css; charset=utf-8");
+            }
+            return env.CreateWebResourceResponse(null, 204, "No Content", "");
+        }
 
         public static bool ShouldBlock(string url)
         {
@@ -188,7 +324,10 @@ namespace TerraLume
             if (path.Contains("/pagead/") || path.Contains("/adsense/"))
                 return true;
             if ((host == "youtube.com" || host.EndsWith(".youtube.com")) &&
-                (path.StartsWith("/api/stats/ads") || path == "/ptracking" || path.StartsWith("/get_midroll_info")))
+                (path.StartsWith("/api/stats/ads") ||
+                 path == "/ptracking" ||
+                 path.StartsWith("/get_midroll_info") ||
+                 path.StartsWith("/youtubei/v1/player/ad_break")))
                 return true;
 
             return false;
