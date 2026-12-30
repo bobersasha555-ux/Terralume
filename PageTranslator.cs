@@ -297,7 +297,7 @@ namespace TerraLume
             _selectedLang = PageTranslator.GetSystemLangCode();
             _langRects = new Rectangle[PageTranslator.Languages.Length];
             BuildLayout();
-            Deactivate += delegate { if (Visible) Hide(); };
+            Deactivate += delegate { if (Visible) PopoverAnimator.HideSmooth(this); };
         }
 
         private void BuildLayout()
@@ -341,11 +341,11 @@ namespace TerraLume
         {
             if (Visible)
             {
-                Hide();
+                PopoverAnimator.HideSmooth(this);
                 return;
             }
             UpdateState(dark, accent, translated, activeLang, statusText);
-            if (owner != null && Owner == null) Owner = owner;
+            if (owner != null && Owner != owner) Owner = owner;
             Point pt = anchor.PointToScreen(new Point(anchor.Width / 2, anchor.Height));
             Rectangle wa = Screen.FromControl(anchor).WorkingArea;
             int barBottom = anchor.Parent != null
@@ -355,9 +355,7 @@ namespace TerraLume
             int y = Math.Min(wa.Bottom - PopH - 8, barBottom + 6);
             if (!IsHandleCreated) CreateHandle();
             ApplyRounded();
-            Location = new Point(x, y);
-            Show(owner);
-            Activate();
+            PopoverAnimator.ShowSmooth(this, x, y);
         }
 
         public void UpdateState(bool dark, Color accent, bool translated, string activeLang, string statusText)

@@ -267,7 +267,7 @@ namespace TerraLume
             DoubleBuffered = true;
             Size = new Size(PopW, 200);
             KeyPreview = true;
-            Deactivate += delegate { if (Visible) { _lastHideUtc = DateTime.UtcNow; Hide(); } };
+            Deactivate += delegate { if (Visible) { _lastHideUtc = DateTime.UtcNow; PopoverAnimator.HideSmooth(this); } };
             KeyDown += delegate (object s, KeyEventArgs ke) { if (ke.KeyCode == Keys.Escape) { _lastHideUtc = DateTime.UtcNow; Hide(); } };
         }
 
@@ -283,12 +283,17 @@ namespace TerraLume
 
         public void ToggleFromAnchor(Control anchor, Form owner, bool dark, Color accent)
         {
-            if (Visible) { _lastHideUtc = DateTime.UtcNow; Hide(); return; }
+            if (Visible)
+            {
+                _lastHideUtc = DateTime.UtcNow;
+                PopoverAnimator.HideSmooth(this);
+                return;
+            }
             if ((DateTime.UtcNow - _lastHideUtc).TotalMilliseconds < 220) return;
             _dark = dark;
             _accent = accent;
             RefreshData();
-            if (owner != null && Owner == null) Owner = owner;
+            if (owner != null && Owner != owner) Owner = owner;
             Point pt = anchor.PointToScreen(new Point(anchor.Width / 2, anchor.Height));
             Rectangle wa = Screen.FromControl(anchor).WorkingArea;
             int barBottom = anchor.Parent != null
@@ -298,9 +303,7 @@ namespace TerraLume
             int y = Math.Min(wa.Bottom - Height - 8, barBottom + 6);
             if (!IsHandleCreated) CreateHandle();
             try { int p = 2; DwmSetWindowAttribute(Handle, 33, ref p, sizeof(int)); } catch { }
-            Location = new Point(x, y);
-            Show(owner);
-            Activate();
+            PopoverAnimator.ShowSmooth(this, x, y);
         }
 
         public void RefreshData()
@@ -766,7 +769,7 @@ namespace TerraLume
             ShowInTaskbar = false;
             Size = new Size(PopW, PopH);
             KeyPreview = true;
-            Deactivate += delegate { if (Visible) { _lastHideUtc = DateTime.UtcNow; Hide(); } };
+            Deactivate += delegate { if (Visible) { _lastHideUtc = DateTime.UtcNow; PopoverAnimator.HideSmooth(this); } };
             KeyDown += delegate (object s, KeyEventArgs ke) { if (ke.KeyCode == Keys.Escape) { _lastHideUtc = DateTime.UtcNow; Hide(); } };
 
             _titleLbl = new Label
@@ -854,7 +857,7 @@ namespace TerraLume
             _revealedId = "";
             ApplyTheme();
             RebuildList();
-            if (owner != null && Owner == null) Owner = owner;
+            if (owner != null && Owner != owner) Owner = owner;
             Point pt = anchor.PointToScreen(new Point(anchor.Width / 2, anchor.Height));
             Rectangle wa = Screen.FromControl(anchor).WorkingArea;
             int barBottom = anchor.Parent != null
@@ -864,9 +867,7 @@ namespace TerraLume
             int y = Math.Min(wa.Bottom - PopH - 8, barBottom + 6);
             if (!IsHandleCreated) CreateHandle();
             try { int p = 2; DwmSetWindowAttribute(Handle, 33, ref p, sizeof(int)); } catch { }
-            Location = new Point(x, y);
-            Show(owner);
-            Activate();
+            PopoverAnimator.ShowSmooth(this, x, y);
         }
 
         private void ApplyTheme()

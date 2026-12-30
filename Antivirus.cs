@@ -998,7 +998,7 @@ namespace TerraLume
             if (Visible)
             {
                 _lastHideUtc = DateTime.UtcNow;
-                Hide();
+                PopoverAnimator.HideSmooth(this);
             }
         }
 
@@ -1014,7 +1014,7 @@ namespace TerraLume
 
             UpdateState(enabled, dark, accent);
             BrowserAntivirus.ClearAlert();
-            if (owner != null && Owner == null) Owner = owner;
+            if (owner != null && Owner != owner) Owner = owner;
 
             Point pt = anchor.PointToScreen(new Point(anchor.Width / 2, anchor.Height));
             Rectangle wa = Screen.FromControl(anchor).WorkingArea;
@@ -1026,10 +1026,9 @@ namespace TerraLume
             if (x < wa.Left + 8) x = wa.Left + 8;
             if (x + PopW > wa.Right - 8) x = wa.Right - PopW - 8;
             if (y + PopH > wa.Bottom - 8) y = wa.Bottom - PopH - 8;
-            Location = new Point(x, y);
-            Show();
+            if (!IsHandleCreated) CreateHandle();
             ApplyRounded();
-            Activate();
+            PopoverAnimator.ShowSmooth(this, x, y);
             Invalidate();
         }
 

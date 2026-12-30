@@ -410,7 +410,165 @@ namespace TerraLume
         {
             string iso, eng, nat;
             GetSystemLanguageInfo(out iso, out eng, out nat);
-            return iso + "|" + (query ?? "").Trim().ToLowerInvariant();
+            return "v6|" + iso + "|" + (query ?? "").Trim().ToLowerInvariant();
+        }
+
+        private static bool IsMemeOrParodySnippet(string query, string title, string snippet)
+        {
+            string qLow = (query ?? "").ToLowerInvariant();
+            if (qLow.Contains("мем") || qLow.Contains("прикол") || qLow.Contains("парод") ||
+                qLow.Contains("meme") || qLow.Contains("parody") || qLow.Contains("фейк") ||
+                qLow.Contains("переозвуч") || qLow.Contains("пранк"))
+                return false;
+            string tx = ((title ?? "") + " " + (snippet ?? "")).ToLowerInvariant();
+            if (tx.Contains("физрук") || tx.Contains("нагитев") || tx.Contains("прикол") ||
+                tx.Contains("пароди") || tx.Contains("рофл") || tx.Contains("угар") ||
+                tx.Contains("ржач") || tx.Contains("пранк") || tx.Contains("переозвуч") ||
+                tx.Contains("нейросеть озвуч") || tx.Contains("fan dub") || tx.Contains("fandub") ||
+                tx.Contains("parody") || tx.Contains("meme"))
+                return true;
+            // Много хештегов или "watch on" — почти всегда репост/прикол/видео-блог
+            if (tx.Contains("#dota") || tx.Contains("#csgo") || tx.Contains("watch on") || tx.Contains("теги: #"))
+                return true;
+            return false;
+        }
+
+        private static int GetSourceTrustScore(string dom, string url, string title, string snippet, string query)
+        {
+            string d = (dom ?? "").ToLowerInvariant();
+            string u = (url ?? "").ToLowerInvariant();
+            if (string.IsNullOrEmpty(d)) return 0;
+            if (IsAdDomain(d)) return -200;
+            if (IsMemeOrParodySnippet(query, title, snippet)) return -140;
+
+            // Высокодоверенные энциклопедии, официальные вики и документация
+            if (d.EndsWith("wikipedia.org") || d.EndsWith("britannica.com") || d.EndsWith("wikimedia.org") || d.EndsWith("wikidata.org"))
+                return 100;
+            if (d.EndsWith(".fandom.com") || d == "liquipedia.net" || d.EndsWith(".liquipedia.net") || d == "uesp.net" || d == "bulbapedia.bulbagarden.net")
+                return 96;
+            if (d.EndsWith(".gov") || d.EndsWith(".gov.ru") || d.EndsWith(".edu") || d == "nasa.gov" || d == "arxiv.org" || d.Contains("ncbi.nlm.nih.gov"))
+                return 95;
+            if (d == "behindthevoiceactors.com" || d == "imdb.com" || d.EndsWith(".imdb.com") || d == "kinopoisk.ru" || d.EndsWith(".kinopoisk.ru") || d == "kino-teatr.ru" || d == "shikimori.one" || d == "myanimelist.net")
+                return 92;
+            if (d == "learn.microsoft.com" || d == "docs.microsoft.com" || d == "developer.mozilla.org" || d == "python.org" || d.EndsWith(".python.org") || d == "github.com" || d == "stackoverflow.com" || d.EndsWith("wikihow.com"))
+                return 90;
+            if (d == "store.steampowered.com" || d == "steamcommunity.com" || d == "dota2.com" || d == "reuters.com" || d == "bbc.com" || d == "tass.ru" || d == "rbc.ru" || d == "habr.com")
+                return 78;
+
+            // Низкое доверие: видео-репосты, форумы ответов, жёлтые игровые/мем-блоги
+            if (d == "mmoboom.ru" || d.EndsWith(".mmoboom.ru") || d == "fishki.net" || d == "yaplakal.com" || d == "joyreactor.cc" || d == "pikabu.ru")
+                return -90;
+            if (d == "rutube.ru" || d == "youtube.com" || d == "youtu.be" || d == "tiktok.com" || d == "dzen.ru" || d == "vk.com" || u.Contains("/video"))
+                return -45;
+            if (d == "otvet.mail.ru" || d == "znanija.com" || d == "bolshoyvopros.ru" || d == "dobro.press" || d == "life.rambler.ru" || d == "vfokuse.mail.ru" || d == "cian.ru" ||
+                d == "enigma-project.ru" || d.Contains("sonnik") || d.Contains("sonarium") || d == "chto.invest82.ru" || d == "izum.ua")
+                return -60;
+            return 20;
+        }
+
+        // Официальный MediaWiki API для любых *.fandom.com вики (обходит 403 при обычном скрапинге и даёт точные факты из инфобокса и статьи!)
+        private static string TryFetchFandomWikiFacts(string url, string query)
+        {
+            if (string.IsNullOrEmpty(url)) return "";
+            try
+            {
+                Uri u;
+                if (!Uri.TryCreate(url, UriKind.Absolute, out u)) return "";
+                string host = (u.Host ?? "").ToLowerInvariant();
+                if (!host.EndsWith(".fandom.com")) return "";
+                string path = u.AbsolutePath ?? "";
+                int wi = path.IndexOf("/wiki/", StringComparison.OrdinalIgnoreCase);
+                if (wi < 0) return "";
+                string langPrefix = path.Substring(0, wi); // например "/ru" или ""
+                string rawTitle = path.Substring(wi + 6);
+                // Пропускаем подстраницы вроде /Реплики или /Галерея
+                int sl = rawTitle.IndexOf('/');
+                if (sl > 0) rawTitle = rawTitle.Substring(0, sl);
+                if (string.IsNullOrEmpty(rawTitle)) return "";
+                string title = Uri.UnescapeDataString(rawTitle).Replace(' ', '_');
+
+                string apiUrl = "https://" + host + langPrefix + "/api.php?action=query&prop=revisions&rvprop=content&format=json&redirects=1&titles=" + Uri.EscapeDataString(title);
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(apiUrl);
+                req.Method = "GET";
+                req.Proxy = null;
+                req.Timeout = 2200;
+                req.ReadWriteTimeout = 2200;
+                req.UserAgent = "TerraLume/0.3";
+                string json;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    json = sr.ReadToEnd();
+                if (string.IsNullOrEmpty(json)) return "";
+
+                JavaScriptSerializer js = new JavaScriptSerializer { MaxJsonLength = 8 * 1024 * 1024 };
+                Dictionary<string, object> root = js.Deserialize<Dictionary<string, object>>(json);
+                if (root == null || !root.ContainsKey("query")) return "";
+                Dictionary<string, object> qObj = root["query"] as Dictionary<string, object>;
+                if (qObj == null || !qObj.ContainsKey("pages")) return "";
+                Dictionary<string, object> pages = qObj["pages"] as Dictionary<string, object>;
+                if (pages == null) return "";
+
+                string wikiBody = "";
+                foreach (KeyValuePair<string, object> kv in pages)
+                {
+                    Dictionary<string, object> pg = kv.Value as Dictionary<string, object>;
+                    if (pg == null || !pg.ContainsKey("revisions")) continue;
+                    System.Collections.ArrayList revs = pg["revisions"] as System.Collections.ArrayList;
+                    if (revs != null && revs.Count > 0)
+                    {
+                        Dictionary<string, object> r0 = revs[0] as Dictionary<string, object>;
+                        if (r0 != null && r0.ContainsKey("*") && r0["*"] != null)
+                        {
+                            wikiBody = Convert.ToString(r0["*"]);
+                            break;
+                        }
+                    }
+                }
+                if (string.IsNullOrEmpty(wikiBody)) return "";
+
+                string qLow = (query ?? "").ToLowerInvariant();
+                bool askVoice = qLow.Contains("озвуч") || qLow.Contains("голос") || qLow.Contains("voice") || qLow.Contains("акт") || qLow.Contains("actor");
+                List<string> qWords = new List<string>();
+                string[] rawWords = qLow.Split(new char[] { ' ', ',', '.', '?', '!', '-', ':', ';' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < rawWords.Length; i++)
+                    if (rawWords[i].Length >= 4) qWords.Add(rawWords[i].Substring(0, Math.Min(rawWords[i].Length, 5)));
+
+                StringBuilder outSb = new StringBuilder();
+                string[] lines = wikiBody.Split('\n');
+                int hits = 0;
+                for (int i = 0; i < lines.Length && hits < 8; i++)
+                {
+                    string ln = lines[i].Trim();
+                    if (ln.Length < 5 || ln.Length > 420) continue;
+                    string ll = ln.ToLowerInvariant();
+                    bool match = false;
+                    if (askVoice && (ll.Contains("voice") || ll.Contains("озвуч") || ll.Contains("актёр дубляжа") || ll.Contains("актер дубляжа")))
+                        match = true;
+                    if (!match && ln.StartsWith("|") && ln.Contains("="))
+                    {
+                        for (int w = 0; w < qWords.Count; w++)
+                            if (ll.Contains(qWords[w])) { match = true; break; }
+                    }
+                    if (!match && qWords.Count > 0 && (ln.StartsWith("*") || ln.Length > 40))
+                    {
+                        int wc = 0;
+                        for (int w = 0; w < qWords.Count; w++)
+                            if (ll.Contains(qWords[w])) wc++;
+                        if (wc >= Math.Min(2, qWords.Count)) match = true;
+                    }
+                    if (!match) continue;
+                    // Чистим простую вики-разметку [[...|...]] и {{...}}
+                    string clean = Regex.Replace(ln, @"\[\[[^\]|]+\|([^\]]+)\]\]", "$1");
+                    clean = Regex.Replace(clean, @"\[\[([^\]]+)\]\]", "$1");
+                    clean = Regex.Replace(clean, @"\{\{[^}]+\}\}", "");
+                    clean = clean.Replace("'''", "").Replace("''", "").TrimStart('|', '*', ' ');
+                    if (clean.Length < 6) continue;
+                    outSb.Append(clean).Append("\n");
+                    hits++;
+                }
+                return outSb.ToString().Trim();
+            }
+            catch { return ""; }
         }
 
         public static AiOverviewResponse TryGetCachedAiOverview(string query)
@@ -499,18 +657,7 @@ namespace TerraLume
             List<Task> dataTasks = new List<Task>();
             Stopwatch aiSw = Stopwatch.StartNew();
 
-            // Запускаем настоящий ИИ-ответ СРАЗУ параллельно с Википедией и DDG (не ждём 1.2с перед стартом ИИ!)
-            bool llmOk = false;
-            string llmLead = "";
-            string llmSum = "";
-            string llmTitle = "";
-            List<string> llmBullets = null;
-            Task llmTask = Task.Factory.StartNew(delegate
-            {
-                llmOk = TryGenerateRealAiAnswer(q, cleanQ, "", "", webResp, null, sysIso, sysEng, sysNat, out llmLead, out llmSum, out llmTitle, out llmBullets);
-            });
-
-            // Запускаем Википедию (приоритет — системный язык!), DDG и чтение топ-2 страниц ОДНОВРЕМЕННО
+            // 2) Сначала быстро параллельно собираем проверенные факты: Википедия (язык системы), DDG и топ-2 страницы (~0.4–0.8с)
             if (!skipWiki && cleanQ.Length > 0)
             {
                 dataTasks.Add(Task.Factory.StartNew(delegate
@@ -553,18 +700,50 @@ namespace TerraLume
                     dOut[ci] = FetchReadablePageExtract(sr.Url, sr.Domain, sr.Title);
                 }));
             }
+            // Параллельно дёргаем официальный MediaWiki API для найденных *.fandom.com вики (даёт точные факты из инфобокса без 403!)
+            string fandomFacts = "";
+            string fandomDom = "";
+            if (webResp != null && webResp.Results != null)
+            {
+                string bestFandomUrl = "";
+                for (int i = 0; i < webResp.Results.Count && i < 6; i++)
+                {
+                    SearchResult sr = webResp.Results[i];
+                    if (sr == null || string.IsNullOrEmpty(sr.Url)) continue;
+                    if (sr.Url.IndexOf(".fandom.com/", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        sr.Url.IndexOf("/wiki/", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                        sr.Url.IndexOf("Реплики", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        sr.Url.IndexOf("Quotes", StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        bestFandomUrl = sr.Url;
+                        fandomDom = string.IsNullOrEmpty(sr.Domain) ? FaviconResolver.GetDomain(sr.Url) : sr.Domain;
+                        break;
+                    }
+                }
+                if (!string.IsNullOrEmpty(bestFandomUrl))
+                {
+                    dataTasks.Add(Task.Factory.StartNew(delegate
+                    {
+                        fandomFacts = TryFetchFandomWikiFacts(bestFandomUrl, q);
+                    }));
+                }
+            }
             if (dataTasks.Count > 0)
             {
-                try { Task.WaitAll(dataTasks.ToArray(), 950); } catch { }
-            }
-            // Ждём ИИ-ответ не дольше ~2.6с суммарно (обычно отвечает за 0.4–2.0с!)
-            int remainMs = Math.Max(0, 2600 - (int)aiSw.ElapsedMilliseconds);
-            if (!llmTask.IsCompleted && remainMs > 0)
-            {
-                try { llmTask.Wait(remainMs); } catch { }
+                try { Task.WaitAll(dataTasks.ToArray(), 1300); } catch { }
             }
 
             List<AiPageExtract> deepPages = new List<AiPageExtract>();
+            if (!string.IsNullOrEmpty(fandomFacts))
+            {
+                AiPageExtract fe = new AiPageExtract { Url = "", Domain = fandomDom, Title = fandomDom, Items = new List<AiPageItem>() };
+                string[] flines = fandomFacts.Split('\n');
+                for (int i = 0; i < flines.Length && i < 6; i++)
+                    if (!string.IsNullOrEmpty(flines[i].Trim()))
+                        fe.Items.Add(new AiPageItem { Text = flines[i].Trim(), IsStep = false });
+                if (fe.Items.Count > 0)
+                    deepPages.Add(fe);
+            }
             for (int i = 0; i < dOut.Length; i++)
                 if (dOut[i] != null && dOut[i].Items != null && dOut[i].Items.Count > 0)
                     deepPages.Add(dOut[i]);
@@ -577,6 +756,20 @@ namespace TerraLume
                 ddgSrc = "";
                 ddgTopics.Clear();
             }
+
+            // 2.5) Передаём собранные факты (Википедия + DDG + страницы + сниппеты + сегодняшняя дата) прямо в ИИ — точность резко выше!
+            bool llmOk = false;
+            string llmLead = "";
+            string llmSum = "";
+            string llmTitle = "";
+            List<string> llmBullets = null;
+            string groundText = wikiText ?? "";
+            if (!string.IsNullOrEmpty(ddgText) && !string.Equals(ddgText, wikiText, StringComparison.OrdinalIgnoreCase))
+            {
+                groundText = string.IsNullOrEmpty(groundText) ? ddgText : (groundText + "\n" + ddgText);
+            }
+            string groundTitle = !string.IsNullOrEmpty(wikiTitle) ? wikiTitle : ddgHeading;
+            llmOk = TryGenerateRealAiAnswer(q, cleanQ, groundTitle, groundText, webResp, deepPages, sysIso, sysEng, sysNat, out llmLead, out llmSum, out llmTitle, out llmBullets);
 
             WikiCard wikiCard = null;
             if (!string.IsNullOrEmpty(wikiText) && !string.IsNullOrEmpty(wikiUrl))
@@ -602,8 +795,8 @@ namespace TerraLume
             string summary = "";
             string badge = sysRu ? "Обзор от ИИ" : "AI Overview";
 
-            // 2.5) Настоящий ИИ-ответ уже считался параллельно!
-            if (llmTask.IsCompleted && llmOk && !string.IsNullOrEmpty(llmLead))
+            // 2.5) Используем проверенный ИИ-ответ, построенный с опорой на реальные источники
+            if (llmOk && !string.IsNullOrEmpty(llmLead))
             {
                 List<string> trIn = new List<string>();
                 trIn.Add(llmLead);
@@ -638,12 +831,22 @@ namespace TerraLume
                 }
                 if (webResp != null && webResp.Results != null)
                 {
-                    for (int i = 0; i < webResp.Results.Count && sources.Count < 6; i++)
+                    List<KeyValuePair<int, SearchResult>> ranked = new List<KeyValuePair<int, SearchResult>>();
+                    for (int i = 0; i < webResp.Results.Count; i++)
                     {
                         SearchResult sr = webResp.Results[i];
                         if (sr == null || string.IsNullOrEmpty(sr.Url)) continue;
                         string dom = string.IsNullOrEmpty(sr.Domain) ? FaviconResolver.GetDomain(sr.Url) : sr.Domain;
-                        if (!IsAdDomain(dom) && !string.IsNullOrEmpty(dom) && seenDom.Add(dom))
+                        int score = GetSourceTrustScore(dom, sr.Url, sr.Title, sr.Snippet, q);
+                        if (score < 0) continue; // пропускаем мем/пародийные/репост-источники!
+                        ranked.Add(new KeyValuePair<int, SearchResult>(score, sr));
+                    }
+                    ranked.Sort(delegate (KeyValuePair<int, SearchResult> a, KeyValuePair<int, SearchResult> b) { return b.Key.CompareTo(a.Key); });
+                    for (int i = 0; i < ranked.Count && sources.Count < 6; i++)
+                    {
+                        SearchResult sr = ranked[i].Value;
+                        string dom = string.IsNullOrEmpty(sr.Domain) ? FaviconResolver.GetDomain(sr.Url) : sr.Domain;
+                        if (!string.IsNullOrEmpty(dom) && seenDom.Add(dom))
                             sources.Add(new AiOverviewSource { Domain = dom, Url = sr.Url, Title = sr.Title ?? dom });
                     }
                 }
@@ -766,49 +969,69 @@ namespace TerraLume
                 List<KeyValuePair<int, string>> scoredSteps = new List<KeyValuePair<int, string>>();
                 HashSet<string> localSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                // Сначала добавляем проверенные абзацы и шаги с реальных открытых страниц
+                // Сначала добавляем проверенные абзацы и шаги с реальных открытых страниц (с учётом доверия к источнику)
+                List<KeyValuePair<int, SearchResult>> fbRankedResults = new List<KeyValuePair<int, SearchResult>>();
+                for (int i = 0; i < webResp.Results.Count; i++)
+                {
+                    SearchResult sr0 = webResp.Results[i];
+                    if (sr0 == null || string.IsNullOrEmpty(sr0.Url)) continue;
+                    string dom0 = string.IsNullOrEmpty(sr0.Domain) ? FaviconResolver.GetDomain(sr0.Url) : sr0.Domain;
+                    if (IsAdDomain(dom0)) continue;
+                    int ts0 = GetSourceTrustScore(dom0, sr0.Url, sr0.Title, sr0.Snippet, q);
+                    fbRankedResults.Add(new KeyValuePair<int, SearchResult>(ts0, sr0));
+                }
+                fbRankedResults.Sort(delegate(KeyValuePair<int, SearchResult> a, KeyValuePair<int, SearchResult> b) { return b.Key.CompareTo(a.Key); });
+                bool hasTrustedFb = fbRankedResults.Count > 0 && fbRankedResults[0].Key >= 50;
+
+                bool qAboutDream = Regex.IsMatch((q ?? "").ToLowerInvariant(), @"\b(?:сон|сна|сну|сном|сне|сны|снов|сонник|снится|присни|dream)\b");
                 for (int p = 0; p < deepPages.Count; p++)
                 {
                     AiPageExtract dp = deepPages[p];
+                    string dDom = string.IsNullOrEmpty(dp.Domain) ? FaviconResolver.GetDomain(dp.Url) : dp.Domain;
+                    int dTrust = GetSourceTrustScore(dDom, dp.Url, dp.Title, "", q);
+                    if (hasTrustedFb && dTrust < 0) continue;
+                    int trustBonus = Math.Max(-55, Math.Min(45, dTrust / 2));
                     for (int j = 0; j < dp.Items.Count; j++)
                     {
                         string raw = CleanOverviewText(dp.Items[j].Text);
-                        if (raw.Length < 28 || raw.Length > 340 || IsBoilerplateSnippet(raw) || IsSeoFluff(raw)) continue;
+                        if (raw.Length < 28 || raw.Length > 340 || IsBoilerplateSnippet(raw) || IsSeoFluff(raw) || IsJunkAnswerSentence(raw, qAboutDream)) continue;
                         string key = NormalizeSentenceKey(raw);
                         if (!localSeen.Add(key)) continue;
-                        int sc = ScoreAnswerSentence(cleanQ, q, raw, dp.Title ?? "", p, dp.Items[j].IsStep, isHowTo, isCompare) + 18;
+                        int sc = ScoreAnswerSentence(cleanQ, q, raw, dp.Title ?? "", p, dp.Items[j].IsStep, isHowTo, isCompare) + 18 + trustBonus;
+                        if (sc < 5) continue;
                         if (dp.Items[j].IsStep && isHowTo)
                             scoredSteps.Add(new KeyValuePair<int, string>(sc, TrimOverviewSentence(raw, 260)));
                         else
                             scoredSents.Add(new KeyValuePair<int, string>(sc, TrimOverviewSentence(raw, 300)));
                     }
-                    string dom = string.IsNullOrEmpty(dp.Domain) ? FaviconResolver.GetDomain(dp.Url) : dp.Domain;
-                    if (!string.IsNullOrEmpty(dom) && sources.Count < 8 && seenDom.Add(dom))
-                        sources.Add(new AiOverviewSource { Domain = dom, Url = dp.Url, Title = dp.Title ?? dom });
+                    if (!string.IsNullOrEmpty(dDom) && dTrust >= 0 && sources.Count < 8 && seenDom.Add(dDom))
+                        sources.Add(new AiOverviewSource { Domain = dDom, Url = dp.Url, Title = dp.Title ?? dDom });
                 }
 
-                // Затем дополняем сниппетами выдачи
-                for (int i = 0; i < webResp.Results.Count; i++)
+                // Затем дополняем сниппетами выдачи в порядке доверия
+                for (int i = 0; i < fbRankedResults.Count; i++)
                 {
-                    SearchResult sr = webResp.Results[i];
-                    if (sr == null || string.IsNullOrEmpty(sr.Url)) continue;
+                    int rTrust = fbRankedResults[i].Key;
+                    SearchResult sr = fbRankedResults[i].Value;
                     string snip = CleanOverviewText(sr.Snippet ?? "");
                     string dom = string.IsNullOrEmpty(sr.Domain) ? FaviconResolver.GetDomain(sr.Url) : sr.Domain;
-                    if (!IsAdDomain(dom) && snip.Length >= 30 && !IsBoilerplateSnippet(snip) && !IsSeoFluff(snip))
+                    if (!(hasTrustedFb && rTrust < 0) && rTrust > -80 && snip.Length >= 30 && !IsBoilerplateSnippet(snip) && !IsSeoFluff(snip))
                     {
+                        int trustBonus = Math.Max(-55, Math.Min(45, rTrust / 2));
                         List<string> snipSents = SplitSentences(snip);
                         if (snipSents.Count == 0) snipSents.Add(PickBestSnippetSentence(snip));
-                        for (int j = 0; j < snipSents.Count && j < 2; j++)
+                        for (int j = 0; j < snipSents.Count && j < 3; j++)
                         {
                             string sent = TrimOverviewSentence(snipSents[j], 300);
-                            if (sent.Length < 30 || IsBoilerplateSnippet(sent) || IsSeoFluff(sent)) continue;
+                            if (sent.Length < 26 || IsBoilerplateSnippet(sent) || IsSeoFluff(sent) || IsJunkAnswerSentence(sent, qAboutDream)) continue;
                             string key = NormalizeSentenceKey(sent);
                             if (!localSeen.Add(key)) continue;
-                            int sc = ScoreAnswerSentence(cleanQ, q, sent, sr.Title ?? "", i, false, isHowTo, isCompare);
+                            int sc = ScoreAnswerSentence(cleanQ, q, sent, sr.Title ?? "", i, false, isHowTo, isCompare) + trustBonus;
+                            if (sc < 5) continue;
                             scoredSents.Add(new KeyValuePair<int, string>(sc, sent));
                         }
                     }
-                    if (!string.IsNullOrEmpty(dom) && sources.Count < 8 && seenDom.Add(dom))
+                    if (!string.IsNullOrEmpty(dom) && rTrust >= 0 && sources.Count < 8 && seenDom.Add(dom))
                     {
                         sources.Add(new AiOverviewSource { Domain = dom, Url = sr.Url, Title = sr.Title ?? dom });
                     }
@@ -912,8 +1135,36 @@ namespace TerraLume
                 Wiki = wikiCard,
                 Badge = badge
             };
-            SaveAiCache(q, outResp);
+            if (wikiText.Length > 0)
+                SaveAiCache(q, outResp);
             return outResp;
+        }
+
+        private static DateTime _pollinationsRetryAfterUtc = DateTime.MinValue;
+
+        private static void RecordPollinationsCooldown(WebException wex)
+        {
+            try
+            {
+                HttpWebResponse resp = wex.Response as HttpWebResponse;
+                if (resp != null && (int)resp.StatusCode == 402)
+                {
+                    int waitSec = 30;
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string body = sr.ReadToEnd() ?? "";
+                        Match m = Regex.Match(body, @"Retry after\s+(\d+)\s*s", RegexOptions.IgnoreCase);
+                        if (m.Success)
+                        {
+                            int parsed;
+                            if (int.TryParse(m.Groups[1].Value, out parsed) && parsed > 0 && parsed <= 120)
+                                waitSec = parsed;
+                        }
+                    }
+                    _pollinationsRetryAfterUtc = DateTime.UtcNow.AddSeconds(waitSec);
+                }
+            }
+            catch { }
         }
 
         private static bool TryGenerateRealAiAnswer(
@@ -927,6 +1178,7 @@ namespace TerraLume
             aiTitle = "";
             aiBullets = new List<string>();
             if (string.IsNullOrEmpty(query) || query.Trim().Length < 2) return false;
+            if (DateTime.UtcNow < _pollinationsRetryAfterUtc) return false;
 
             try
             {
@@ -940,93 +1192,170 @@ namespace TerraLume
                 if (deepPages != null && deepPages.Count > 0)
                 {
                     int added = 0;
-                    for (int i = 0; i < deepPages.Count && added < 3; i++)
+                    for (int i = 0; i < deepPages.Count && added < 6; i++)
                     {
                         AiPageExtract dp = deepPages[i];
                         if (dp == null || dp.Items == null) continue;
-                        for (int j = 0; j < dp.Items.Count && added < 3; j++)
+                        bool isOfficialWiki = (!string.IsNullOrEmpty(dp.Domain) &&
+                            (dp.Domain.EndsWith(".fandom.com", StringComparison.OrdinalIgnoreCase) ||
+                             dp.Domain.EndsWith("liquipedia.net", StringComparison.OrdinalIgnoreCase) ||
+                             dp.Domain.EndsWith("wikipedia.org", StringComparison.OrdinalIgnoreCase)));
+                        string tag = isOfficialWiki ? ("[HIGH TRUST WIKI: " + dp.Domain + "] ") : "Web fact: ";
+                        for (int j = 0; j < dp.Items.Count && added < 6; j++)
                         {
                             string t = CleanOverviewText(dp.Items[j].Text);
-                            if (t.Length < 30 || IsBoilerplateSnippet(t) || IsSeoFluff(t)) continue;
-                            if (t.Length > 260) t = t.Substring(0, 260);
-                            ctx.Append("Web fact: ").Append(t).Append("\n");
+                            if (t.Length < 10 || IsBoilerplateSnippet(t) || IsSeoFluff(t)) continue;
+                            if (!isOfficialWiki && IsMemeOrParodySnippet(query, dp.Title, t)) continue;
+                            if (t.Length > 300) t = t.Substring(0, 300);
+                            ctx.Append(tag).Append(t).Append("\n");
                             added++;
                         }
                     }
                 }
                 if (webResp != null && webResp.Results != null)
                 {
-                    int sCount = 0;
-                    for (int i = 0; i < webResp.Results.Count && sCount < 4; i++)
+                    List<KeyValuePair<int, SearchResult>> rankedSnips = new List<KeyValuePair<int, SearchResult>>();
+                    for (int i = 0; i < webResp.Results.Count; i++)
                     {
                         SearchResult sr = webResp.Results[i];
                         if (sr == null || string.IsNullOrEmpty(sr.Snippet)) continue;
                         string dom = string.IsNullOrEmpty(sr.Domain) ? FaviconResolver.GetDomain(sr.Url) : sr.Domain;
-                        if (IsAdDomain(dom)) continue;
+                        int sc = GetSourceTrustScore(dom, sr.Url, sr.Title, sr.Snippet, query);
+                        if (sc < 0) continue; // выкидываем мемы, пародии, фейк-озвучки, репост-блоги
+                        rankedSnips.Add(new KeyValuePair<int, SearchResult>(sc, sr));
+                    }
+                    rankedSnips.Sort(delegate (KeyValuePair<int, SearchResult> a, KeyValuePair<int, SearchResult> b) { return b.Key.CompareTo(a.Key); });
+                    int sCount = 0;
+                    for (int i = 0; i < rankedSnips.Count && sCount < 6; i++)
+                    {
+                        SearchResult sr = rankedSnips[i].Value;
+                        string dom = string.IsNullOrEmpty(sr.Domain) ? FaviconResolver.GetDomain(sr.Url) : sr.Domain;
                         string sn = CleanOverviewText(sr.Snippet);
-                        if (sn.Length < 28 || IsBoilerplateSnippet(sn) || IsSeoFluff(sn)) continue;
-                        if (sn.Length > 240) sn = sn.Substring(0, 240);
-                        ctx.Append("Snippet [").Append(dom).Append("]: ").Append(sn).Append("\n");
+                        if (sn.Length < 24 || IsBoilerplateSnippet(sn) || IsSeoFluff(sn)) continue;
+                        if (sn.Length > 280) sn = sn.Substring(0, 280);
+                        string label = rankedSnips[i].Key >= 80 ? "[TRUSTED " : "Snippet [";
+                        ctx.Append(label).Append(dom).Append("]: ").Append(sn).Append("\n");
                         sCount++;
                     }
                 }
 
+                string today = DateTime.Now.ToString("yyyy-MM-dd");
+                string intentHint = IsHowToQuery(query)
+                    ? "Give a direct, calm, immediately actionable lead sentence, then 4-6 clear, concrete, practical step-by-step instructions in bullets (no meta-talk, no teasers, no rhetorical questions)."
+                    : (IsCompareQuery(query)
+                        ? "Compare the options directly by key differences, pros/cons, and when to choose each."
+                        : "Think carefully and give the exact direct answer in lead (names, numbers, dates, clear explanation) and concrete useful facts in bullets.");
+
                 string sysPrompt =
-                    "You are the AI Overview engine inside the TerraLume browser. " +
-                    "Actually answer the user's question directly, accurately, clearly, and naturally — no fluff, no greetings, no ads, no typos. " +
-                    "CRITICAL: Write your ENTIRE response strictly in " + sysEng + " (" + sysNat + "), the user's Windows system language, even if the query or snippets are in another language. " +
-                    "Use the provided web context when helpful, ignore promotional spam. " +
-                    "If the question asks how to do something, give clear ordered practical steps in bullets. " +
+                    "You are a clear, calm, intelligent AI Overview assistant inside the TerraLume browser. Today's date is " + today + ". " +
+                    "Answer strictly in " + sysEng + " (" + sysNat + "), the user's Windows system language, even if the query or sources are in another language. " +
+                    "CLARITY & QUALITY RULES: Write plain, crystal-clear, well-structured, direct explanations that any person immediately understands. " +
+                    "Use 100% pure " + sysEng + " vocabulary — NEVER insert stray foreign words (e.g. Spanish/English nouns). " +
+                    "Think for yourself using both sound common sense / general knowledge and reliable facts from the context below. " +
+                    "Be calm, practical, matter-of-fact, and respectful — never judgmental, never childish, never preachy. " +
+                    "Do NOT repeat the lead in summary (leave summary empty unless there is a distinct extra tip/warning). " +
+                    "NEVER repeat article intros ('In this article we...', 'Expert told media...'), forum usernames/posts ('User X wrote...'), dream interpretations (unless the user asked about dreams), or fake statistics (do NOT invent WHO stats, years, or percentages!). " +
+                    "For emergencies, safety, health, or practical 'what to do' questions, put the most urgent concrete steps FIRST. " +
+                    "For factual questions (people, dates, specs, lore), prioritize [HIGH TRUST WIKI], Wikipedia, and [TRUSTED ...] sources, and never use memes, jokes, parodies, or fan-dubs. " +
+                    intentHint + " " +
+                    "No greetings, no ads, no typos, no mixed-script words, no markdown **bold** inside JSON strings. " +
                     "Return ONLY valid JSON with no markdown or code fences: " +
-                    "{\"lead\":\"direct concise answer (1-3 sentences)\",\"summary\":\"optional extra helpful sentence or empty string\",\"title\":\"short section title in " + sysEng + "\",\"bullets\":[\"concise fact or step 1\",\"concise fact or step 2\",\"concise fact or step 3\"]}";
+                    "{\"lead\":\"clear, direct 1-2 sentence answer in plain language\",\"summary\":\"optional short helpful tip (or empty string)\",\"title\":\"short clear section title in " + sysEng + "\",\"bullets\":[\"crisp self-contained point/step 1\",\"crisp self-contained point/step 2\",\"crisp self-contained point/step 3\",\"crisp self-contained point/step 4\",\"optional point/step 5\"]}";
 
                 string userPrompt = "User query: " + query;
                 if (ctx.Length > 0)
-                    userPrompt += "\n\nReference context:\n" + ctx.ToString();
+                    userPrompt += "\n\nVerified reference context:\n" + ctx.ToString();
 
-                JavaScriptSerializer jss = new JavaScriptSerializer();
-                Dictionary<string, object> payload = new Dictionary<string, object>();
-                payload["model"] = "openai";
-                payload["messages"] = new object[]
-                {
-                    new Dictionary<string, object> { { "role", "system" }, { "content", sysPrompt } },
-                    new Dictionary<string, object> { { "role", "user" }, { "content", userPrompt } }
-                };
-                byte[] bodyBytes = Encoding.UTF8.GetBytes(jss.Serialize(payload));
-
-                HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://text.pollinations.ai/openai");
-                req.Method = "POST";
-                req.ContentType = "application/json; charset=utf-8";
-                req.UserAgent = "TerraLume/0.3";
-                req.Timeout = 2800;
-                req.ReadWriteTimeout = 2800;
-                req.ContentLength = bodyBytes.Length;
-                using (Stream rs = req.GetRequestStream())
-                    rs.Write(bodyBytes, 0, bodyBytes.Length);
-
-                string respText = "";
-                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                    respText = sr.ReadToEnd();
-
-                if (string.IsNullOrEmpty(respText)) return false;
-
-                Dictionary<string, object> root = jss.Deserialize<Dictionary<string, object>>(respText);
                 string content = "";
-                if (root != null && root.ContainsKey("choices"))
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+
+                // Попытка 1: структурированный POST /openai с таймаутом 10 с, чтобы модель успевала додумать полный ответ
+                try
                 {
-                    System.Collections.ArrayList choices = root["choices"] as System.Collections.ArrayList;
-                    if (choices != null && choices.Count > 0)
+                    Dictionary<string, object> payload = new Dictionary<string, object>();
+                    payload["model"] = "openai";
+                    payload["temperature"] = 0.2;
+                    payload["max_tokens"] = 650;
+                    payload["messages"] = new object[]
                     {
-                        Dictionary<string, object> ch0 = choices[0] as Dictionary<string, object>;
-                        if (ch0 != null && ch0.ContainsKey("message"))
+                        new Dictionary<string, object> { { "role", "system" }, { "content", sysPrompt } },
+                        new Dictionary<string, object> { { "role", "user" }, { "content", userPrompt } }
+                    };
+                    byte[] bodyBytes = Encoding.UTF8.GetBytes(jss.Serialize(payload));
+
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create("https://text.pollinations.ai/openai");
+                    req.Method = "POST";
+                    req.Proxy = null;
+                    req.ContentType = "application/json; charset=utf-8";
+                    req.UserAgent = "TerraLume/0.3";
+                    req.KeepAlive = true;
+                    req.Timeout = 10000;
+                    req.ReadWriteTimeout = 10000;
+                    req.ContentLength = bodyBytes.Length;
+                    using (Stream rs = req.GetRequestStream())
+                        rs.Write(bodyBytes, 0, bodyBytes.Length);
+
+                    string respText = "";
+                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                        respText = sr.ReadToEnd();
+
+                    if (!string.IsNullOrEmpty(respText))
+                    {
+                        Dictionary<string, object> root = jss.Deserialize<Dictionary<string, object>>(respText);
+                        if (root != null && root.ContainsKey("choices"))
                         {
-                            Dictionary<string, object> msg = ch0["message"] as Dictionary<string, object>;
-                            if (msg != null && msg.ContainsKey("content") && msg["content"] != null)
-                                content = Convert.ToString(msg["content"]).Trim();
+                            System.Collections.ArrayList choices = root["choices"] as System.Collections.ArrayList;
+                            if (choices != null && choices.Count > 0)
+                            {
+                                Dictionary<string, object> ch0 = choices[0] as Dictionary<string, object>;
+                                if (ch0 != null && ch0.ContainsKey("message"))
+                                {
+                                    Dictionary<string, object> msg = ch0["message"] as Dictionary<string, object>;
+                                    if (msg != null && msg.ContainsKey("content") && msg["content"] != null)
+                                        content = Convert.ToString(msg["content"]).Trim();
+                                }
+                            }
                         }
                     }
                 }
+                catch (WebException wex)
+                {
+                    RecordPollinationsCooldown(wex);
+                    content = "";
+                }
+                catch { content = ""; }
+
+                // Попытка 2 (резервный канал, если POST вернул не-402 ошибку/таймаут): быстрый GET-эндпоинт с тем же контекстом
+                if (string.IsNullOrEmpty(content) && DateTime.UtcNow >= _pollinationsRetryAfterUtc)
+                {
+                    try
+                    {
+                        string shortCtx = ctx.Length > 750 ? ctx.ToString(0, 750) : ctx.ToString();
+                        string flatPrompt = "Answer directly, thoughtfully, and concisely strictly in " + sysEng + " (no greetings, no markdown, no article teasers). "
+                            + "Today: " + today + ". Query: " + query
+                            + (string.IsNullOrEmpty(shortCtx) ? "" : (" Context: " + shortCtx.Replace('\n', ' ')))
+                            + " Give 1-2 clear summary sentences, then 4-5 concise actionable bullet points starting with '- '.";
+                        string gUrl = "https://text.pollinations.ai/" + Uri.EscapeDataString(flatPrompt) + "?temperature=0.2";
+                        HttpWebRequest greq = (HttpWebRequest)WebRequest.Create(gUrl);
+                        greq.Method = "GET";
+                        greq.Proxy = null;
+                        greq.KeepAlive = true;
+                        greq.UserAgent = "TerraLume/0.3";
+                        greq.Timeout = 8500;
+                        greq.ReadWriteTimeout = 8500;
+                        using (HttpWebResponse gresp = (HttpWebResponse)greq.GetResponse())
+                        using (StreamReader gsr = new StreamReader(gresp.GetResponseStream(), Encoding.UTF8))
+                            content = (gsr.ReadToEnd() ?? "").Trim();
+                    }
+                    catch (WebException wex)
+                    {
+                        RecordPollinationsCooldown(wex);
+                        content = "";
+                    }
+                    catch { content = ""; }
+                }
+
                 if (string.IsNullOrEmpty(content)) return false;
 
                 // Срезаем возможные ```json ... ``` обёртки
@@ -1053,34 +1382,87 @@ namespace TerraLume
                         if (ans.TryGetValue("lead", out o) && o != null) aiLead = Convert.ToString(o).Trim();
                         if (ans.TryGetValue("summary", out o) && o != null) aiSummary = Convert.ToString(o).Trim();
                         if (ans.TryGetValue("title", out o) && o != null) aiTitle = Convert.ToString(o).Trim();
-                        if (ans.TryGetValue("bullets", out o) && o is System.Collections.ArrayList)
+                        string[] bKeys = new string[] { "bullets", "steps", "facts", "points", "items" };
+                        for (int bk = 0; bk < bKeys.Length && aiBullets.Count == 0; bk++)
                         {
-                            System.Collections.ArrayList bl = (System.Collections.ArrayList)o;
-                            for (int i = 0; i < bl.Count && aiBullets.Count < 6; i++)
+                            if (!ans.TryGetValue(bKeys[bk], out o) || o == null) continue;
+                            System.Collections.IList bl = o as System.Collections.IList;
+                            if (bl != null)
                             {
-                                string it = bl[i] != null ? Convert.ToString(bl[i]).Trim() : "";
-                                if (it.Length >= 8) aiBullets.Add(it);
+                                for (int i = 0; i < bl.Count && aiBullets.Count < 6; i++)
+                                {
+                                    object elem = bl[i];
+                                    string it = "";
+                                    if (elem is Dictionary<string, object>)
+                                    {
+                                        Dictionary<string, object> ed = (Dictionary<string, object>)elem;
+                                        object ev;
+                                        if (ed.TryGetValue("text", out ev) && ev != null) it = Convert.ToString(ev);
+                                        else if (ed.TryGetValue("step", out ev) && ev != null) it = Convert.ToString(ev);
+                                        else if (ed.TryGetValue("action", out ev) && ev != null) it = Convert.ToString(ev);
+                                        else if (ed.TryGetValue("description", out ev) && ev != null) it = Convert.ToString(ev);
+                                    }
+                                    else if (elem != null)
+                                    {
+                                        it = Convert.ToString(elem);
+                                    }
+                                    it = (it ?? "").Trim();
+                                    if (it.Length >= 8) aiBullets.Add(it);
+                                }
+                            }
+                            else if (o is string)
+                            {
+                                string[] slines = Convert.ToString(o).Replace("\r", "").Split('\n');
+                                for (int i = 0; i < slines.Length && aiBullets.Count < 6; i++)
+                                {
+                                    string it = CleanBulletPrefix(Regex.Replace(slines[i].Trim(), @"^\d{1,2}[\.\)]\s+", ""));
+                                    if (it.Length >= 8) aiBullets.Add(it);
+                                }
                             }
                         }
                     }
                 }
                 else
                 {
-                    // Простой fallback, если модель ответила чистым текстом
-                    aiLead = TrimOverviewSentence(CleanOverviewText(content), 420);
+                    // Простой разбор текстового ответа (поддерживает '- ', '• ', '* ', '1. ', '2) ' и убирает **bold**)
+                    string[] lines = content.Replace("\r", "").Split('\n');
+                    StringBuilder leadSb = new StringBuilder();
+                    for (int li = 0; li < lines.Length; li++)
+                    {
+                        string ln = lines[li].Trim().Replace("**", "");
+                        if (ln.Length == 0) continue;
+                        bool isBulletLine = ln.StartsWith("- ") || ln.StartsWith("• ") || ln.StartsWith("* ")
+                            || Regex.IsMatch(ln, @"^\d{1,2}[\.\)]\s+");
+                        if (isBulletLine)
+                        {
+                            string b = CleanBulletPrefix(Regex.Replace(ln, @"^\d{1,2}[\.\)]\s+", ""));
+                            if (b.Length >= 8 && aiBullets.Count < 6) aiBullets.Add(b);
+                        }
+                        else if (leadSb.Length < 420)
+                        {
+                            if (leadSb.Length > 0) leadSb.Append(' ');
+                            leadSb.Append(ln);
+                        }
+                    }
+                    aiLead = TrimOverviewSentence(CleanOverviewText(leadSb.ToString()), 440);
+                    if (string.IsNullOrEmpty(aiLead) && aiBullets.Count > 0)
+                    {
+                        aiLead = aiBullets[0];
+                        aiBullets.RemoveAt(0);
+                    }
                 }
 
                 if (string.IsNullOrEmpty(aiLead) || aiLead.Length < 18) return false;
-                aiLead = CleanBulletPrefix(aiLead);
-                aiSummary = CleanBulletPrefix(aiSummary);
-                aiTitle = CleanBulletPrefix(aiTitle);
+                aiLead = CleanBulletPrefix(aiLead.Replace("**", ""));
+                aiSummary = CleanBulletPrefix(aiSummary.Replace("**", ""));
+                aiTitle = CleanBulletPrefix(aiTitle.Replace("**", ""));
                 if (!IsCleanLlmText(aiLead, sysIso)) return false;
                 if (!string.IsNullOrEmpty(aiSummary) && !IsCleanLlmText(aiSummary, sysIso)) aiSummary = "";
                 if (!string.IsNullOrEmpty(aiTitle) && !IsCleanLlmText(aiTitle, sysIso)) aiTitle = "";
                 List<string> goodBullets = new List<string>();
                 for (int i = 0; i < aiBullets.Count; i++)
                 {
-                    string cb = CleanBulletPrefix(aiBullets[i]);
+                    string cb = CleanBulletPrefix(aiBullets[i].Replace("**", ""));
                     if (cb.Length >= 8 && IsCleanLlmText(cb, sysIso))
                         goodBullets.Add(cb);
                 }
@@ -1143,9 +1525,14 @@ namespace TerraLume
             string low = s.ToLowerInvariant();
             if (low.Contains("payment required") || low.Contains("rate limit") ||
                 low.Contains("service unavailable") || low.Contains("as an ai") ||
-                low.Contains("i cannot answer"))
+                low.Contains("i cannot answer") || low.Contains("bad gateway") ||
+                low.Contains("pollinations.ai") || low.Contains("free tier") ||
+                low.Contains("api key") || low.Contains("error 402") ||
+                low.Contains("error 502") || low.Contains("quota exceeded"))
                 return false;
             if (sysIso != "zh" && sysIso != "ja" && sysIso != "ko" && HasCjk(s))
+                return false;
+            if ((sysIso == "ru" || sysIso == "uk" || sysIso == "be") && Regex.IsMatch(s, @"[áéíóúñçãõàèìòùâêîôû]", RegexOptions.IgnoreCase))
                 return false;
             if (HasMixedCyrLatWord(s))
                 return false;
@@ -1835,7 +2222,7 @@ namespace TerraLume
         {
             if (string.IsNullOrEmpty(s)) return "";
             string t = WebUtility.HtmlDecode(TagRe.Replace(s, " "));
-            t = t.Replace("\u0301", "");
+            t = t.Replace("\u0301", "").Replace("\u00AD", "").Replace("\u200B", "").Replace("\uFEFF", "");
             t = WikiNoiseRe.Replace(t, " ");
             t = EmptyParenRe.Replace(t, " ");
             t = WsRe.Replace(t, " ");
@@ -1927,10 +2314,35 @@ namespace TerraLume
 
         private static readonly string[] SeoFluffMarkers = new string[]
         {
-            "в этой статье мы", "мы расскажем", "узнайте как", "читайте также",
-            "поделиться в соцсетях", "оставьте комментарий", "наш телеграм",
-            "подпишитесь на", "реклама", "erid:", "актуально на 20", "содержание статьи"
+            "в этой статье мы", "в данной статье", "мы расскажем", "мы расскажет",
+            "узнайте как", "узнайте, что считают", "найдите единомышленников",
+            "читайте также", "поделиться в соцсетях", "оставьте комментарий",
+            "наш телеграм", "подпишитесь на", "реклама", "erid:", "актуально на 20",
+            "содержание статьи", "написал пост", "написала пост", "пост пикабушника",
+            "получил на него", "в ответах mail", "ответах mail", "главное не паниковать",
+            "вот как действовать шаг за шагом", "поделитесь своей точкой зрения"
         };
+
+        private static bool IsJunkAnswerSentence(string s, bool qAboutDream)
+        {
+            if (string.IsNullOrEmpty(s)) return true;
+            string tr = s.Trim();
+            if (tr.EndsWith("?") || tr.EndsWith("?»") || tr.EndsWith("?\"")) return true;
+            if (tr.Contains("!!!") || tr.Contains("???") || tr.Contains("💙") || tr.Contains("🔥")) return true;
+            string l = tr.ToLowerInvariant();
+            if (l.StartsWith("пользователь ") || l.Contains("написал пост") || l.Contains("написала пост") ||
+                l.Contains("пост пикабушника") || l.Contains("пикабушник") || l.Contains("получил на него ") ||
+                l.Contains("в ответах mail") || l.Contains("ответы mail") || l.Contains("вот как действовать") ||
+                l.Contains("главное не паниковать") || l.Contains("в данной статье") || l.Contains("в этой статье") ||
+                l.Contains("мы расскажет") || l.Contains("мы расскажем") || l.Contains("мы поговорим") ||
+                l.Contains("ранее мы ") || l.Contains("прочитайте инструкцию"))
+                return true;
+            if (!qAboutDream && (l.Contains("во сне") || l.Contains("грёз") || l.Contains("грез") ||
+                l.Contains("сонник") || l.Contains("к чему снится") || l.Contains("толкование снов") ||
+                l.Contains("наяву")))
+                return true;
+            return false;
+        }
 
         private static readonly string[] AnswerCueWords = new string[]
         {
@@ -1969,6 +2381,12 @@ namespace TerraLume
             string l = (s ?? "").ToLowerInvariant();
             if (l.Contains("карте «мир»") || l.Contains("кэшбэк") || l.Contains("промокод") || l.Contains("акции и скидки") || l.Contains("выбирайте выгодные покупки"))
                 return true;
+            if (l.Contains("статья автора") || l.Contains("в дзене") || l.Contains("к сожалению, не редкость") ||
+                l.Contains("рассказал ") || l.Contains("рассказала ") || l.Contains("рассказываем,") ||
+                l.Contains("а что делать, если") || l.Contains("добро.медиа") || l.Contains("читать далее") ||
+                l.Contains("если ваше имущество пострадало") || l.Contains("необходимо разъяснить") ||
+                l.Contains("снизилось на ") || l.Contains("выросло на ") || l.Contains("при этом чаще всего"))
+                return true;
             for (int i = 0; i < SeoFluffMarkers.Length; i++)
                 if (l.Contains(SeoFluffMarkers[i])) return true;
             return false;
@@ -1987,8 +2405,20 @@ namespace TerraLume
                 }
             }
             if (isHowTo && isStep) sc += 20;
+            if (isHowTo)
+            {
+                if (Regex.IsMatch(sl, @"\b(?:вызовите|позвоните|сообщите|наберите|уходите|выйдите|покиньте|закройте|перекройте|обесточьте|отключите|дышите|пригнитесь|эвакуируйте|не пользуйтесь|не открывайте|не заходите|не возвращайтесь|не тушите|call|leave|evacuate|close|avoid|never use|dial)\b"))
+                    sc += 26;
+                string rqLow = (rawQ ?? "").ToLowerInvariant();
+                bool isEmergQ = Regex.IsMatch(rqLow, @"пожар|горит|дым|газ|кров|инсульт|инфаркт|отрав|утоп|сознани|дтп|взрыв|авар|fire|burn|bleed|emergency|poison|chok");
+                if (isEmergQ && Regex.IsMatch(sl, @"\b(?:101|112|01|911|103|102|104)\b"))
+                    sc += 24;
+            }
             if (isHowTo && Regex.IsMatch(sent, @"\b\d+\s*(?:мин|сек|ч|час|гр|г|кг|мл|л|ст\.?\s*л|ч\.?\s*л|°|пропорц|1\s*[:/]\s*2)", RegexOptions.IgnoreCase))
                 sc += 16;
+            // Понижаем обрывочные вводные фразы, чтобы в главном ответе всегда стояла цельная ясная мысль
+            if (Regex.IsMatch(sl, @"^(?:это следует|так что|вот как|при этом|однако|кроме того|в свою очередь|кстати|итак)\b"))
+                sc -= 26;
             if (isCompare && (sl.Contains("быстрее") || sl.Contains("проще") || sl.Contains("лучше") || sl.Contains("минус") || sl.Contains("плюс") || sl.Contains("подходит")))
                 sc += 12;
             if (sent.EndsWith("?")) sc -= 12;
@@ -4225,7 +4655,7 @@ namespace TerraLume
                 + "if(MODE==='cur_ripples'&&Math.hypot(vx,vy)>3&&ripples.length<24)ripples.push({x:mx,y:my,r:8,a:0.65});"
                 + "if(MODE==='cur_sparks'){var cnt=Math.min(5,1+Math.floor(Math.hypot(vx,vy)/8));for(var i=0;i<cnt&&sparks.length<120;i++)sparks.push({x:mx,y:my,vx:(Math.random()-0.5)*4.2+vx*0.18,vy:(Math.random()-0.5)*4.2+vy*0.18,life:1,r:1.6+Math.random()*2.5});}"
                 + "if(MODE==='cur_bubbles'&&Math.random()<0.42&&bubbles.length<45)bubbles.push({x:mx+(Math.random()-0.5)*16,y:my+(Math.random()-0.5)*16,r:6+Math.random()*18,vy:0.6+Math.random()*1.4,life:1});"
-                + "if(MODE==='cur_glowgrid'){var gx=Math.floor(mx/48),gy=Math.floor(my/48);gridMap[gx+','+gy]=1;}"
+                + "if(MODE==='cur_glowgrid'){var s=48,dx=mx-pmx,dy=my-pmy,dist=Math.hypot(dx,dy),steps=Math.max(1,Math.min(20,Math.ceil(dist/16)));for(var stp=0;stp<=steps;stp++){var px=pmx+dx*(stp/steps),py=pmy+dy*(stp/steps);gridMap[Math.floor(px/s)+','+Math.floor(py/s)]=1;}}"
                 + "}"
                 + "document.addEventListener('mousemove',function(e){onMove(e.clientX,e.clientY);});"
                 + "document.addEventListener('mousedown',function(e){var r=cv.getBoundingClientRect();var x=e.clientX-r.left,y=e.clientY-r.top;ripples.push({x:x,y:y,r:10,a:0.85});for(var i=0;i<10&&sparks.length<120;i++){var a=Math.random()*6.283,sp=1.5+Math.random()*4;sparks.push({x:x,y:y,vx:Math.cos(a)*sp,vy:Math.sin(a)*sp,life:1,r:2+Math.random()*2});}});"
@@ -4244,7 +4674,7 @@ namespace TerraLume
                 + "function dLens(){bg(DARK?'#0B0C16':'#F2F4FA');var st=48;for(var x=24;x<W;x+=st)for(var y=24;y<H;y+=st){var d=Math.hypot(x-sx,y-sy);var f=Math.max(0,1-d/220);var r=2.4+f*11;ctx.strokeStyle='rgba('+c1[0]+','+c1[1]+','+c1[2]+','+(0.16+f*0.65)+')';ctx.lineWidth=1.4;ctx.beginPath();ctx.arc(x,y,r,0,6.283);ctx.stroke();}}"
                 + "function dCompass(){bg(DARK?'#0A0D14':'#F1F5FA');var st=54;ctx.lineCap='round';for(var x=27;x<W;x+=st)for(var y=27;y<H;y+=st){var a=Math.atan2(sy-y,sx-x),d=Math.hypot(sx-x,sy-y),f=Math.max(0,1-d/320);ctx.strokeStyle='rgba('+c1[0]+','+c1[1]+','+c1[2]+','+(0.22+f*0.7)+')';ctx.lineWidth=1.6+f*1.4;ctx.beginPath();ctx.moveTo(x-Math.cos(a)*11,y-Math.sin(a)*11);ctx.lineTo(x+Math.cos(a)*13,y+Math.sin(a)*13);ctx.stroke();}}"
                 + "function dWave(){bg(DARK?'#080C18':'#EFF4FC');for(var row=0;row<12;row++){var by=H*(0.08+row*0.075);ctx.strokeStyle='rgba('+(row%2?c2[0]:c1[0])+','+(row%2?c2[1]:c1[1])+','+(row%2?c2[2]:c1[2])+','+(DARK?'0.38':'0.26')+')';ctx.lineWidth=1.8;ctx.beginPath();for(var x=0;x<=W;x+=20){var d=Math.hypot(x-sx,by-sy);var pull=Math.exp(-d*d/18000)*(sy-by)*0.42;var y=by+pull+Math.sin(x*0.01+t*0.03+row)*4;if(x===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}ctx.stroke();}}"
-                + "function dGlowGrid(){bg(DARK?'#0A0B12':'#F2F4F9');var s=48;var gx=Math.floor(sx/s),gy=Math.floor(sy/s);gridMap[gx+','+gy]=1;Object.keys(gridMap).forEach(function(k){gridMap[k]-=0.02;if(gridMap[k]<=0){delete gridMap[k];return;}var ps=k.split(',');var x=parseInt(ps[0],10)*s,y=parseInt(ps[1],10)*s;ctx.fillStyle='rgba('+c1[0]+','+c1[1]+','+c1[2]+','+(gridMap[k]*(DARK?0.45:0.28))+')';ctx.fillRect(x+2,y+2,s-4,s-4);});ctx.strokeStyle=DARK?'rgba(255,255,255,0.035)':'rgba(15,23,42,0.045)';ctx.lineWidth=1;for(var x=0;x<W;x+=s){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}for(var y=0;y<H;y+=s){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}}"
+                + "function dGlowGrid(){bg(DARK?'#0A0B12':'#F2F4F9');var s=48;if(active){var gx=Math.floor(mx/s),gy=Math.floor(my/s);gridMap[gx+','+gy]=1;}else{var ax=Math.floor(sx/s),ay=Math.floor(sy/s);gridMap[ax+','+ay]=1;}Object.keys(gridMap).forEach(function(k){gridMap[k]-=0.014;if(gridMap[k]<=0){delete gridMap[k];return;}var ps=k.split(',');var x=parseInt(ps[0],10)*s,y=parseInt(ps[1],10)*s;ctx.fillStyle='rgba('+c1[0]+','+c1[1]+','+c1[2]+','+(gridMap[k]*(DARK?0.45:0.28))+')';ctx.fillRect(x+2,y+2,s-4,s-4);});ctx.strokeStyle=DARK?'rgba(255,255,255,0.035)':'rgba(15,23,42,0.045)';ctx.lineWidth=1;for(var x=0;x<W;x+=s){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}for(var y=0;y<H;y+=s){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}}"
                 + "function dPetals(){bg(DARK?'#18121B':'#FFF5F7');for(var i=0;i<petals.length;i++){var p=petals[i];var dx=p.x-sx,dy=p.y-sy,d=Math.hypot(dx,dy);if(d<150&&d>1){p.vx+=dx/d*0.25;p.vy+=dy/d*0.25;}p.vx*=0.98;p.vy*=0.98;p.x+=p.vx+0.35;p.y+=p.vy+0.6;p.a+=p.va;if(p.y>H+20){p.y=-20;p.x=Math.random()*W;}if(p.x>W+20)p.x=-20;if(p.x<-20)p.x=W+20;ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.a);ctx.fillStyle=DARK?'rgba(244,114,182,0.62)':'rgba(236,72,153,0.48)';ctx.beginPath();ctx.ellipse(0,0,p.r,p.r*0.58,0,0,6.283);ctx.fill();ctx.restore();}}"
                 + "function dVortex(){ctx.fillStyle=DARK?'rgba(8,9,18,0.22)':'rgba(242,245,252,0.22)';ctx.fillRect(0,0,W,H);for(var i=0;i<6;i++){var a=t*0.045+i*1.0472,rad=22+i*16+Math.sin(t*0.05+i)*8;var x=sx+Math.cos(a)*rad,y=sy+Math.sin(a)*rad;ctx.strokeStyle='rgba('+(i%2?c2[0]:c1[0])+','+(i%2?c2[1]:c1[1])+','+(i%2?c2[2]:c1[2])+',0.55)';ctx.lineWidth=3;ctx.beginPath();ctx.arc(sx,sy,rad,a,a+1.3);ctx.stroke();ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(x,y,2.2,0,6.283);ctx.fill();}}"
                 + "function dAurora(){bg(DARK?'#080912':'#F0F4FA');var g1=ctx.createRadialGradient(sx,sy,0,sx,sy,Math.max(W,H)*0.48);g1.addColorStop(0,'rgba('+c1[0]+','+c1[1]+','+c1[2]+','+(DARK?'0.42':'0.26')+')');g1.addColorStop(0.55,'rgba('+c2[0]+','+c2[1]+','+c2[2]+','+(DARK?'0.18':'0.12')+')');g1.addColorStop(1,'transparent');ctx.fillStyle=g1;ctx.fillRect(0,0,W,H);}"
@@ -5116,6 +5546,10 @@ namespace TerraLume
             sb.Append("</div><div class=\"tile-t\">").Append(Esc(label)).Append("</div></a>");
         }
 
+        public static int PendingSettingsScrollY;
+        public static bool PendingSeasonOpen;
+        public static string PendingSeasonTab = "";
+
         public static string RenderSettingsHtml()
         {
             return RenderSettingsHtml(new AppSettings(), "general", "themes");
@@ -5665,16 +6099,30 @@ namespace TerraLume
                 + "<div class=\"row\"><div><div class=\"row-title\">Левая панель ИИ</div><div class=\"row-desc\">Боковые кнопки Gemini, DeepSeek, ChatGPT, Perplexity</div></div>"
                 + "<label class=\"switch\"><input type=\"checkbox\"" + (showAiRail ? " checked" : "") + " onchange=\"setOpt('show_ai_rail',this.checked)\"><span class=\"slider\"></span></label></div>"
                 + "</div></div>"
-                // 6. Фоновая музыка (20 процедурных эмбиент-треков)
+                // 6. Фоновая музыка (20 процедурных эмбиент-треков + своя музыка файлом или ссылкой)
                 + "<div class=\"cpane" + (cTab == "music" ? " active" : "") + "\" id=\"cp-music\"><div class=\"card\">"
                 + "<div class=\"row\"><div><div class=\"row-title\">Фоновая музыка</div><div class=\"row-desc\">"
-                + (cfg.BgMusicEnabled ? ("Сейчас играет: " + Esc(BgMusicCatalog.Get(cfg.BgMusicTrack).Title)) : "20 расслабляющих звуковых атмосфер прямо в браузере")
+                + (cfg.BgMusicEnabled
+                    ? ("Сейчас играет: " + Esc(CustomMusicStore.IsCustomId(cfg.BgMusicTrack) && CustomMusicStore.Get(cfg.BgMusicTrack) != null
+                        ? CustomMusicStore.Get(cfg.BgMusicTrack).Title
+                        : BgMusicCatalog.Get(cfg.BgMusicTrack).Title))
+                    : "20 встроенных атмосфер + свои аудиофайлы и ссылки")
                 + "</div></div>"
                 + "<label class=\"switch\"><input type=\"checkbox\"" + (cfg.BgMusicEnabled ? " checked" : "") + " onchange=\"setOpt('bg_music_enabled',this.checked)\"><span class=\"slider\"></span></label></div>"
                 + "<div class=\"row\"><div><div class=\"row-title\">Громкость</div><div class=\"row-desc\">Регулируется плавно в реальном времени</div></div>"
                 + "<div class=\"rng-wrap\"><input type=\"range\" class=\"rng\" min=\"0\" max=\"100\" step=\"1\" value=\"" + cfg.BgMusicVolume + "\" oninput=\"document.getElementById('bgmV').textContent=this.value+'%';setOpt('bg_music_volume',parseInt(this.value));\"><span class=\"rng-v\" id=\"bgmV\">" + cfg.BgMusicVolume + "%</span></div></div>"
+                + "<div class=\"row\" style=\"flex-direction:column;align-items:stretch;gap:8px\">"
+                + "<div class=\"wp-hd\"><div><div class=\"row-title\">Своя музыка</div><div class=\"row-desc\">MP3, WAV, M4A, OGG, FLAC, прямая ссылка или YouTube (играет фоном)</div></div>"
+                + "<button type=\"button\" class=\"btn-pri\" style=\"padding:6px 12px;font-size:12px\" onclick=\"sendMsg({action:'bgm_add_file'})\">Добавить файл</button></div>"
+                + "<div style=\"display:flex;gap:6px;flex-wrap:wrap\">"
+                + "<input type=\"text\" id=\"bgmUrlInp\" class=\"txt-in\" style=\"flex:2;min-width:170px\" placeholder=\"https://...mp3, поток или ссылка на YouTube\">"
+                + "<input type=\"text\" id=\"bgmNameInp\" class=\"txt-in\" style=\"flex:1;min-width:110px\" placeholder=\"Название (необяз.)\">"
+                + "<button type=\"button\" class=\"btn-reset\" style=\"padding:6px 14px;font-size:12px\" onclick=\"var u=(document.getElementById('bgmUrlInp').value||'').trim();if(u)sendMsg({action:'bgm_add_url',url:u,title:(document.getElementById('bgmNameInp').value||'').trim()});\">Добавить</button>"
+                + "</div>"
+                + CustomMusicStore.RenderCustomListHtml(cfg.BgMusicTrack, cfg.BgMusicEnabled)
+                + "</div>"
                 + "<div class=\"row\"><div class=\"wp-hd\"><div><div class=\"row-title\">Выберите атмосферу</div><div class=\"row-desc\">20 треков · играет на всех вкладках без интернета</div></div>"
-                + "<button type=\"button\" class=\"wp-off" + (!cfg.BgMusicEnabled ? " on" : "") + "\" onclick=\"setOpt('bg_music_enabled',false)\">Выкл</button></div>"
+                + "<button type=\"button\" class=\"btn-reset\" style=\"padding:5px 12px;font-size:12px\" onclick=\"setOpt('bg_music_enabled',false)\">Выкл</button></div>"
                 + BgMusicCatalog.RenderGridHtml(cfg.BgMusicTrack, cfg.BgMusicEnabled)
                 + "</div></div></div>"
                 + "</div>"
@@ -5734,7 +6182,9 @@ namespace TerraLume
                 + "<div class=\"toast\" id=\"toast\"></div>"
                 + "<script>"
                 + "var CUR_SEC='" + initSecStr + "',CUR_CTAB='" + cTab + "',REC_BIND=null;"
-                + "function sendMsg(obj){obj.sec=CUR_SEC;obj.ctab=CUR_CTAB;if(window.chrome&&window.chrome.webview){window.chrome.webview.postMessage(JSON.stringify(obj));}}"
+                + "var __tlInitSy=" + Math.Max(0, PendingSettingsScrollY) + ",__tlInitSfOpen=" + (PendingSeasonOpen ? "1" : "0") + ",__tlInitSea='" + (PendingSeasonTab ?? "").Replace("'", "") + "';"
+                + "function sendMsg(obj){obj.sec=CUR_SEC;obj.ctab=CUR_CTAB;obj.sy=Math.round(window.scrollY||document.documentElement.scrollTop||document.body.scrollTop||0);try{var f=document.getElementById('seasonFolder');obj.sfopen=(f&&f.classList.contains('open'))?1:0;var st=document.querySelector('.sea-tab.active');obj.seatab=st?(st.getAttribute('data-sea')||''):'';}catch(e){}if(window.chrome&&window.chrome.webview){window.chrome.webview.postMessage(JSON.stringify(obj));}}"
+                + "window.tlSyncBgm=function(on,trackId,label){try{var cb=document.querySelector('#cp-music input[type=\"checkbox\"]');if(cb)cb.checked=!!on;var bs=document.querySelectorAll('#cp-music .wp-btn');for(var i=0;i<bs.length;i++){var oc=bs[i].getAttribute('onclick')||'';bs[i].classList.toggle('active',!!on&&oc.indexOf(\"'\"+trackId+\"'\")>=0);}var desc=document.querySelector('#cp-music .row .row-desc');if(desc)desc.textContent=on?('Сейчас играет: '+label):'20 встроенных атмосфер + свои аудиофайлы и ссылки';}catch(e){}};"
                 + "function setOpt(k,v){sendMsg({action:'set',key:k,value:v});}"
                 + "function showSec(id){CUR_SEC=id;var s=document.querySelectorAll('.sec');for(var i=0;i<s.length;i++)s[i].classList.toggle('active',s[i].id==='sec-'+id);var n=document.querySelectorAll('.nav-item');for(var j=0;j<n.length;j++)n[j].classList.toggle('active',n[j].id==='nav-'+id);}"
                 + "function showCTab(id){CUR_CTAB=id;var p=document.querySelectorAll('.cpane');for(var i=0;i<p.length;i++)p[i].classList.toggle('active',p[i].id==='cp-'+id);var b=document.querySelectorAll('.tab');for(var j=0;j<b.length;j++)b[j].classList.toggle('active',b[j].getAttribute('data-t')===id);}"
@@ -5749,6 +6199,7 @@ namespace TerraLume
                 + "function setBindBtnText(btn,val){btn.setAttribute('data-val',val||'');if(!val){btn.textContent='Отключено';btn.classList.add('off');}else{btn.textContent=val;btn.classList.remove('off');}}"
                 + "function resetBinds(){if(REC_BIND){REC_BIND.classList.remove('rec');REC_BIND=null;setRecState(false);}sendMsg({action:'reset_binds'});}"
                 + "document.addEventListener('keydown',function(e){if(REC_BIND){e.preventDefault();e.stopPropagation();if(e.key==='Escape'&&!e.ctrlKey&&!e.altKey&&!e.shiftKey&&!e.metaKey){setBindBtnText(REC_BIND,REC_BIND.getAttribute('data-val')||'');REC_BIND.classList.remove('rec');REC_BIND=null;setRecState(false);return;}if(e.key==='Backspace'||e.key==='Delete'){var cid=REC_BIND.getAttribute('data-bind');setBindBtnText(REC_BIND,'');REC_BIND.classList.remove('rec');REC_BIND=null;setRecState(false);sendMsg({action:'set_bind',id:cid,value:''});showToast('Бинд отключён');return;}var combo=formatKeyEvent(e);if(!combo)return;var id=REC_BIND.getAttribute('data-bind');var btns=document.querySelectorAll('.bind-btn');for(var i=0;i<btns.length;i++){var b=btns[i];if(b!==REC_BIND&&(b.getAttribute('data-val')||'').toLowerCase()===combo.toLowerCase()){showToast('Уже занято: '+(b.getAttribute('data-title')||'другим действием'));return;}}setBindBtnText(REC_BIND,combo);REC_BIND.classList.remove('rec');REC_BIND=null;setRecState(false);sendMsg({action:'set_bind',id:id,value:combo});showToast('Сохранено: '+combo);return;}if(e.key==='Escape')closeUtModal();},true);"
+                + "(function(){try{if(__tlInitSfOpen){var sf=document.getElementById('seasonFolder');if(sf)sf.classList.add('open');}if(__tlInitSea)showSeaTab(__tlInitSea);if(__tlInitSy>0){var stN=document.createElement('style');stN.textContent='.sec.active,.cpane.active{animation:none!important}';(document.head||document.documentElement).appendChild(stN);window.scrollTo(0,__tlInitSy);requestAnimationFrame(function(){window.scrollTo(0,__tlInitSy);});setTimeout(function(){window.scrollTo(0,__tlInitSy);},20);}}catch(e){}})();"
                 + "</script>" + livePvJs + "</body></html>";
         }
         private static string RenderBindRow(string id, string title, string desc, string val)

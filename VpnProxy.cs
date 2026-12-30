@@ -2379,12 +2379,14 @@ namespace TerraLume
             DoubleBuffered = false; // Важно для DirectComposition WebView2!
             Size = new System.Drawing.Size(PopW, _curPopH);
             _animTimer = new System.Windows.Forms.Timer();
-            _animTimer.Interval = 14;
+            _animTimer.Interval = 12;
             _animTimer.Tick += OnAnimTick;
             Deactivate += delegate
             {
-                if (_shown && _opening && !Bounds.Contains(System.Windows.Forms.Cursor.Position))
-                    HideSmooth();
+                if (!_shown || !_opening) return;
+                if (_view != null && !_view.IsDisposed && _view.ContainsFocus) return;
+                if (Bounds.Contains(System.Windows.Forms.Cursor.Position)) return;
+                HideSmooth();
             };
         }
 
@@ -2436,7 +2438,7 @@ namespace TerraLume
                 HideSmooth();
                 return;
             }
-            if (owner != null && Owner == null) Owner = owner;
+            if (owner != null && Owner != owner) Owner = owner;
             _servers = ProxyStore.Load();
             _curPopH = GetTargetPopH();
 
@@ -2455,7 +2457,7 @@ namespace TerraLume
             ApplyNativeRoundedCorners();
 
             Bounds = new System.Drawing.Rectangle(_anchorX, _targetY - 6, PopW, MinAnimH);
-            if (!Visible) Show(owner);
+            if (!Visible) Show();
             else Activate();
 
             _shown = true;
@@ -2526,6 +2528,11 @@ namespace TerraLume
                 {
                     _animTimer.Stop();
                     _shown = false;
+                    bool hadFocus = (ContainsFocus || System.Windows.Forms.Form.ActiveForm == this);
+                    if (hadFocus && Owner != null && !Owner.IsDisposed && Owner.Visible)
+                    {
+                        try { Owner.Activate(); } catch { }
+                    }
                     Hide();
                 }
             }

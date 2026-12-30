@@ -362,7 +362,7 @@ namespace TerraLume
             ShowInTaskbar = false;
             DoubleBuffered = true;
             Size = new Size(PopW, PopH);
-            Deactivate += delegate { if (Visible) Hide(); };
+            Deactivate += delegate { if (Visible) PopoverAnimator.HideSmooth(this); };
         }
 
         protected override CreateParams CreateParams
@@ -389,11 +389,11 @@ namespace TerraLume
         {
             if (Visible)
             {
-                Hide();
+                PopoverAnimator.HideSmooth(this);
                 return;
             }
             UpdateState(enabled, dark, accent, tabBlocked, totalBlocked);
-            if (owner != null && Owner == null) Owner = owner;
+            if (owner != null && Owner != owner) Owner = owner;
             Point pt = anchor.PointToScreen(new Point(anchor.Width / 2, anchor.Height));
             Rectangle wa = Screen.FromControl(anchor).WorkingArea;
             int barBottom = anchor.Parent != null
@@ -403,9 +403,7 @@ namespace TerraLume
             int y = Math.Min(wa.Bottom - PopH - 8, barBottom + 6);
             if (!IsHandleCreated) CreateHandle();
             ApplyRounded();
-            Location = new Point(x, y);
-            Show(owner);
-            Activate();
+            PopoverAnimator.ShowSmooth(this, x, y);
         }
 
         public void UpdateState(bool enabled, bool dark, Color accent, int tabBlocked, int totalBlocked)

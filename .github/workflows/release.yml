@@ -58,6 +58,22 @@ jobs:
           prerelease: false
           make_latest: "true"
           files: |
-            release/TerraLume.exe
             release/TerraLumeSetup.exe
             release/version.json
+
+      - name: Remove standalone TerraLume.exe asset if present
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = "application/vnd.github+json"
+          }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/releases/tags/Terralume" -Headers $headers
+          foreach ($asset in $rel.assets) {
+            if ($asset.name -eq "TerraLume.exe") {
+              Write-Host "Deleting asset $($asset.name) (id=$($asset.id))..."
+              Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/${{ github.repository }}/releases/assets/$($asset.id)" -Headers $headers
+            }
+          }

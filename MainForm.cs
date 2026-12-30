@@ -213,6 +213,17 @@ namespace TerraLume
         private readonly Timer _chatPollTimer;
         private readonly Timer _mediaTimer;
         private BrowserTab _mediaTab;
+        private MiniPlayerBar _miniPlayer;
+        private bool _miniPlayerWasVis;
+        private bool _bgMusicPausedByBar;
+        private WebView2 _customAudioView;
+        private bool _customAudioReady;
+        private bool _customAudioInitializing;
+        private Action _pendingCustomAudioAction;
+        private int _customAudioPlaySeq;
+        private string _customAudioLoadedId = "";
+        private double _customAudioCur;
+        private double _customAudioDur;
         private BrowserTab _stageDockedTab;
         private bool _mediaDismissed;
         private bool _mediaPollBusy;
@@ -340,6 +351,7 @@ namespace TerraLume
             _tabStrip.Dock = DockStyle.Top;
             _tabStrip.TabSelected += SelectTab;
             _tabStrip.TabCloseRequested += CloseTab;
+            _tabStrip.TabMuteToggleRequested += ToggleTabMute;
             _tabStrip.TabRightClicked += OnTabRightClicked;
             _tabStrip.TabMoved += OnTabMoved;
             _tabStrip.NewTabRequested += delegate { if (_cfg.AllowNewTabs) AddTab(NewTabUrl, true); };
@@ -509,6 +521,8 @@ namespace TerraLume
                 if (_antivirusPopover != null && _antivirusPopover.Visible) _antivirusPopover.HideQuiet();
                 if (_downloadsPopover != null && _downloadsPopover.Visible) _downloadsPopover.Hide();
                 if (_passwordsPopover != null && _passwordsPopover.Visible) _passwordsPopover.Hide();
+                if (_translatePopover != null && _translatePopover.Visible) _translatePopover.Hide();
+                if (_profilePopover != null && _profilePopover.Visible) _profilePopover.HideImmediate();
                 await _vpnPopover.ToggleFromAnchorAsync(_vpnBtn, this);
             };
 
@@ -646,7 +660,7 @@ namespace TerraLume
             pwTip.SetToolTip(_passwordsBtn, "Менеджер паролей");
             _passwordsBtn.MouseEnter += delegate { _passwordsHover = true; StartIconAnim(); _passwordsBtn.Invalidate(); };
             _passwordsBtn.MouseLeave += delegate { _passwordsHover = false; StartIconAnim(); _passwordsBtn.Invalidate(); };
-            _iconAnimTimer = new System.Windows.Forms.Timer { Interval = 14 };
+            _iconAnimTimer = new System.Windows.Forms.Timer { Interval = 12 };
             _iconAnimTimer.Tick += OnIconAnimTick;
             _passwordsBtn.Paint += PaintPasswordsIcon;
             _passwordsBtn.Click += delegate
@@ -856,6 +870,24 @@ namespace TerraLume
             _searchRow.Controls.Add(_fwdBtn);
             _searchRow.Controls.Add(_reloadBtn);
             _searchRow.Controls.Add(_addrWrap);
+            _miniPlayer = new MiniPlayerBar();
+            _miniPlayer.PrevClicked += delegate { MiniPlayerAction("prev"); };
+            _miniPlayer.PlayPauseClicked += delegate { MiniPlayerAction("play_pause"); };
+            _miniPlayer.NextClicked += delegate { MiniPlayerAction("next"); };
+            _miniPlayer.TitleClicked += delegate { MiniPlayerAction("open_tab"); };
+            _miniPlayer.SeekRequested += delegate (double frac)
+            {
+                if (_mediaTab != null && _tabs.Contains(_mediaTab) && _mediaTab.Ready && !_mediaTab.View.IsDisposed)
+                {
+                    HandleMediaCommandAsync("seek", frac);
+                }
+                else if (_customAudioReady && _customAudioView != null && !_customAudioView.IsDisposed && CustomMusicStore.IsCustomId(_cfg.BgMusicTrack))
+                {
+                    string fStr = Math.Max(0.0, Math.Min(1.0, frac)).ToString("0.####", System.Globalization.CultureInfo.InvariantCulture);
+                    try { _customAudioView.CoreWebView2.ExecuteScriptAsync("if(window.tlBgm)window.tlBgm.seekFrac(" + fStr + ");"); } catch { }
+                }
+            };
+            _searchRow.Controls.Add(_miniPlayer);
             _searchRow.Controls.Add(_readerBtn);
             _searchRow.Controls.Add(_adblockBtn);
             _searchRow.Controls.Add(_avatarBtn);
@@ -1056,6 +1088,7 @@ namespace TerraLume
                 try { _profilePopover.HideImmediate(); _profilePopover.Dispose(); } catch { }
                 try { _aiPanel.DisposeViews(); } catch { }
                 try { BgMusicEngine.Stop(); } catch { }
+                try { if (_customAudioView != null && !_customAudioView.IsDisposed) _customAudioView.Dispose(); } catch { }
                 try { _proxyBridge.Stop(); } catch { }
                 _cfg.Save();
             };
@@ -1675,16 +1708,24 @@ namespace TerraLume
 
         private async void OnFirstShown(object sender, EventArgs e)
         {
-            // Прогреваем TLS-соединение для быстрых подсказок в фоне (0 мс задержки старта)
+            // Прогреваем TLS-соединение и реестр в фоне (0 мс задержки старта)
             AutocompleteService.WarmUp();
             SearchEngine.WarmUp();
             ProxyGeneratorClient.WarmUpInBackground();
             AutoUpdater.CheckInBackground(this, false);
-            AppSettings.SetAutoStartBackground(_cfg.AutoStartBackground);
+            bool autoBg = _cfg.AutoStartBackground;
+            Task.Factory.StartNew(delegate { try { AppSettings.SetAutoStartBackground(autoBg); } catch { } });
             if (_startBackground)
             {
                 _didInitialShowAnim = true;
                 Hide();
+            }
+            _profile = AuthService.LoadProfile();
+            // Запускаем фоновую музыку СРАЗУ параллельно с основным WebView2!
+            if (_profile != null && _cfg.BgMusicEnabled)
+            {
+                ApplyAnyBgMusic(true);
+                SyncMiniPlayerBgMusic();
             }
             try
             {
@@ -1708,7 +1749,6 @@ namespace TerraLume
                 _vpnPanel.SetEnvironment(_env);
                 _vpnPopover.SetEnvironment(_env);
                 await EnsureHomeViewAsync();
-                _profile = AuthService.LoadProfile();
                 if (_profile == null)
                 {
                     await ShowWelcomeAsync("");
@@ -1716,8 +1756,6 @@ namespace TerraLume
                 }
                 _aiRail.Visible = true;
                 UpdateAvatarUI();
-                if (_cfg.BgMusicEnabled)
-                    BgMusicEngine.Apply(true, _cfg.BgMusicTrack, _cfg.BgMusicVolume);
                 if (!string.IsNullOrEmpty(_profile.Username))
                 {
                     string uCopy = _profile.Username;
@@ -2299,14 +2337,14 @@ namespace TerraLume
 
         private static bool StepScale(ref float cur, bool hov, Control c)
         {
-            float tgt = hov ? 1.18f : 1.0f;
+            float tgt = hov ? 1.20f : 1.0f;
             float diff = tgt - cur;
             if (Math.Abs(diff) < 0.004f)
             {
                 if (cur != tgt) { cur = tgt; if (c != null) c.Invalidate(); }
                 return false;
             }
-            cur += diff * 0.28f;
+            cur += diff * 0.30f;
             if (c != null) c.Invalidate();
             return true;
         }
@@ -2617,6 +2655,7 @@ namespace TerraLume
             UpdateAdBlockBtn();
             UpdateReaderBtn();
             UpdateTranslateBtn();
+            SyncMiniPlayerBgMusic();
             if (_antivirusBtn != null) { _antivirusBtn.BackColor = _vpnBtn.BackColor; _antivirusBtn.Invalidate(); }
             if (_downloadsBtn != null) { _downloadsBtn.BackColor = _vpnBtn.BackColor; _downloadsBtn.Invalidate(); }
             if (_passwordsBtn != null) { _passwordsBtn.BackColor = _vpnBtn.BackColor; _passwordsBtn.Invalidate(); }
@@ -3197,10 +3236,315 @@ namespace TerraLume
             return string.IsNullOrEmpty(dom) ? "Браузер" : dom;
         }
 
+        private CoreWebView2Environment _bgmEnv;
+
+        private async void EnsureCustomAudioInitAsync(string bootQuery, Action onReady)
+        {
+            if (_customAudioReady && _customAudioView != null && !_customAudioView.IsDisposed)
+            {
+                if (onReady != null) onReady();
+                return;
+            }
+            _pendingCustomAudioAction = onReady;
+            if (_customAudioInitializing) return;
+            _customAudioInitializing = true;
+            try
+            {
+                CustomMusicStore.EnsureHostHtml();
+                if (_bgmEnv == null)
+                {
+                    string bgmUserData = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "TerraLume", "webview2_bgm");
+                    Directory.CreateDirectory(bgmUserData);
+                    CoreWebView2EnvironmentOptions bOpts = new CoreWebView2EnvironmentOptions(
+                        "--autoplay-policy=no-user-gesture-required"
+                        + " --disable-background-media-suspend"
+                        + " --disable-renderer-backgrounding"
+                        + " --disable-extensions"
+                        + " --no-first-run"
+                        + " --disable-default-apps"
+                        + " --disable-sync"
+                        + " --proxy-server=http://127.0.0.1:" + _proxyBridge.Port
+                        + " --proxy-bypass-list=<-loopback>");
+                    _bgmEnv = await CoreWebView2Environment.CreateAsync(null, bgmUserData, bOpts);
+                }
+                if (_closing || IsDisposed) return;
+
+                _customAudioView = new WebView2();
+                _customAudioView.Size = new Size(240, 240);
+                _customAudioView.Location = new Point(-3000, -3000);
+                _customAudioView.TabStop = false;
+                Controls.Add(_customAudioView);
+
+                await _customAudioView.EnsureCoreWebView2Async(_bgmEnv);
+                if (_closing || IsDisposed || _customAudioView == null || _customAudioView.IsDisposed) return;
+                _customAudioView.CoreWebView2.IsMuted = false;
+                _customAudioView.CoreWebView2.SetVirtualHostNameToFolderMapping(
+                    "tl-bgm.local",
+                    CustomMusicStore.MusicDir,
+                    CoreWebView2HostResourceAccessKind.Allow);
+                _customAudioView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
+                _customAudioView.CoreWebView2.Settings.AreDevToolsEnabled = false;
+
+                TaskCompletionSource<bool> navTcs = new TaskCompletionSource<bool>();
+                _customAudioView.CoreWebView2.NavigationCompleted += delegate
+                {
+                    navTcs.TrySetResult(true);
+                };
+                string navUrl = "https://tl-bgm.local/host.html" + (string.IsNullOrEmpty(bootQuery) ? "" : ("?" + bootQuery));
+                _customAudioView.CoreWebView2.Navigate(navUrl);
+                await Task.WhenAny(navTcs.Task, Task.Delay(5000));
+                if (_closing || IsDisposed || _customAudioView == null || _customAudioView.IsDisposed) return;
+                _customAudioReady = true;
+                Action act = _pendingCustomAudioAction;
+                _pendingCustomAudioAction = null;
+                if (act != null) act();
+                else if (!_cfg.BgMusicEnabled || !CustomMusicStore.IsCustomId(_cfg.BgMusicTrack))
+                    try { _customAudioView.CoreWebView2.ExecuteScriptAsync("if(window.tlBgm)window.tlBgm.pause();"); } catch { }
+            }
+            catch { }
+            finally
+            {
+                _customAudioInitializing = false;
+            }
+        }
+
+        private void PlayCustomBgMusicUrl(string trackId, string url, double vol, bool sameTrack)
+        {
+            string vJs = vol.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+            if (!_customAudioReady && !_customAudioInitializing && !string.IsNullOrEmpty(url))
+            {
+                _customAudioLoadedId = trackId;
+                string q = "file=" + Uri.EscapeDataString(url) + "&vol=" + vJs;
+                EnsureCustomAudioInitAsync(q, null);
+                return;
+            }
+            EnsureCustomAudioInitAsync(null, delegate
+            {
+                if (_closing || IsDisposed || !_customAudioReady || _customAudioView == null || _customAudioView.IsDisposed) return;
+                if (!_cfg.BgMusicEnabled || !string.Equals(_cfg.BgMusicTrack, trackId, StringComparison.OrdinalIgnoreCase)) return;
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+                string uJs = jss.Serialize(url);
+                bool reuse = sameTrack && string.Equals(_customAudioLoadedId, trackId, StringComparison.OrdinalIgnoreCase);
+                _customAudioLoadedId = trackId;
+                string js = "if(window.tlBgm)window.tlBgm.playFile(" + uJs + "," + vJs + "," + (reuse ? "true" : "false") + ");";
+                try { _customAudioView.CoreWebView2.ExecuteScriptAsync(js); } catch { }
+            });
+        }
+
+        private void PlayCustomBgMusicYouTube(string trackId, string videoId, double vol, bool sameTrack)
+        {
+            string vJs = vol.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+            // Мгновенный старт YouTube iframe сразу при загрузке host.html (без ожидания NavigationCompleted и iframe_api!)
+            if (!_customAudioReady && !_customAudioInitializing && !string.IsNullOrEmpty(videoId))
+            {
+                _customAudioLoadedId = trackId;
+                string q = "yt=" + Uri.EscapeDataString(videoId) + "&vol=" + vJs;
+                EnsureCustomAudioInitAsync(q, null);
+                return;
+            }
+            EnsureCustomAudioInitAsync(null, delegate
+            {
+                if (_closing || IsDisposed || !_customAudioReady || _customAudioView == null || _customAudioView.IsDisposed) return;
+                if (!_cfg.BgMusicEnabled || !string.Equals(_cfg.BgMusicTrack, trackId, StringComparison.OrdinalIgnoreCase)) return;
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+                string idJs = jss.Serialize(videoId);
+                bool reuse = sameTrack && string.Equals(_customAudioLoadedId, trackId, StringComparison.OrdinalIgnoreCase);
+                _customAudioLoadedId = trackId;
+                string js = "if(window.tlBgm)window.tlBgm.playYt(" + idJs + "," + vJs + "," + (reuse ? "true" : "false") + ");";
+                try { _customAudioView.CoreWebView2.ExecuteScriptAsync(js); } catch { }
+            });
+        }
+
+        private void PlayCustomBgMusicTrack(CustomMusicTrack ct, bool forceRefreshYt)
+        {
+            if (ct == null) return;
+            int seq = ++_customAudioPlaySeq;
+            double vol = Math.Max(0.0, Math.Min(1.0, _cfg.BgMusicVolume / 100.0));
+            bool alreadyLoaded = !forceRefreshYt && string.Equals(_customAudioLoadedId, ct.Id, StringComparison.OrdinalIgnoreCase);
+
+            string ytId = ct.IsUrl ? CustomMusicStore.ExtractYouTubeId(ct.Source) : null;
+            if (!string.IsNullOrEmpty(ytId))
+            {
+                // Сразу запускаем фоновое воспроизведение без открытия YouTube-вкладок
+                PlayCustomBgMusicYouTube(ct.Id, ytId, vol, alreadyLoaded);
+
+                // Если название ещё не подтянулось (равно ID), обновим его асинхронно
+                bool needTitle = string.IsNullOrEmpty(ct.Title) || string.Equals(ct.Title, ytId, StringComparison.OrdinalIgnoreCase);
+                if (needTitle)
+                {
+                    Task.Run(delegate
+                    {
+                        string resolvedTitle;
+                        if (CustomMusicStore.TryFetchYouTubeTitle(ytId, out resolvedTitle) && !string.IsNullOrEmpty(resolvedTitle))
+                        {
+                            try
+                            {
+                                if (_closing || IsDisposed) return;
+                                BeginInvoke((Action)(delegate
+                                {
+                                    if (_closing || IsDisposed || seq != _customAudioPlaySeq) return;
+                                    if (CustomMusicStore.UpdateTitle(ct.Id, resolvedTitle))
+                                    {
+                                        BrowserTab cur = CurrentTab();
+                                        if (cur != null && cur.LogicalUrl != null && cur.LogicalUrl.StartsWith(SettingsUrl, StringComparison.OrdinalIgnoreCase))
+                                            ApplyThemeToUI(true, "custom", "music");
+                                    }
+                                }));
+                            }
+                            catch { }
+                        }
+                    });
+                }
+                return;
+            }
+
+            string url = CustomMusicStore.GetPlayableUrl(ct);
+            PlayCustomBgMusicUrl(ct.Id, url, vol, alreadyLoaded);
+        }
+
+        private void ApplyAnyBgMusic(bool enabled)
+        {
+            if (!enabled)
+            {
+                _customAudioPlaySeq++;
+                BgMusicEngine.Stop();
+                if (_customAudioReady && _customAudioView != null && !_customAudioView.IsDisposed)
+                    try { _customAudioView.CoreWebView2.ExecuteScriptAsync("if(window.tlBgm)window.tlBgm.pause();"); } catch { }
+                return;
+            }
+
+            if (CustomMusicStore.IsCustomId(_cfg.BgMusicTrack))
+            {
+                CustomMusicTrack ct = CustomMusicStore.Get(_cfg.BgMusicTrack);
+                if (ct == null)
+                {
+                    _cfg.BgMusicTrack = "aurora";
+                    BgMusicEngine.Apply(true, _cfg.BgMusicTrack, _cfg.BgMusicVolume);
+                    return;
+                }
+                BgMusicEngine.Stop();
+                PlayCustomBgMusicTrack(ct, false);
+            }
+            else
+            {
+                _customAudioPlaySeq++;
+                if (_customAudioReady && _customAudioView != null && !_customAudioView.IsDisposed)
+                    try { _customAudioView.CoreWebView2.ExecuteScriptAsync("if(window.tlBgm)window.tlBgm.pause();"); } catch { }
+                BgMusicEngine.Apply(true, _cfg.BgMusicTrack, _cfg.BgMusicVolume);
+            }
+        }
+
+        private void SetAnyBgMusicVolume(int volPercent)
+        {
+            BgMusicEngine.SetVolume(volPercent);
+            if (_customAudioReady && _customAudioView != null && !_customAudioView.IsDisposed)
+            {
+                string vJs = Math.Max(0.0, Math.Min(1.0, volPercent / 100.0)).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+                try { _customAudioView.CoreWebView2.ExecuteScriptAsync("if(window.tlBgm)window.tlBgm.setVolume(" + vJs + ");"); } catch { }
+            }
+        }
+
+        private List<string> GetAllBgMusicIds()
+        {
+            List<string> ids = new List<string>();
+            List<CustomMusicTrack> cust = CustomMusicStore.GetAll();
+            for (int i = 0; i < cust.Count; i++) ids.Add(cust[i].Id);
+            for (int i = 0; i < BgMusicCatalog.All.Count; i++) ids.Add(BgMusicCatalog.All[i].Id);
+            return ids;
+        }
+
+        private async void PollCustomBgAudioAsync()
+        {
+            if (!_customAudioReady || _customAudioView == null || _customAudioView.IsDisposed) return;
+            if (!CustomMusicStore.IsCustomId(_cfg.BgMusicTrack)) return;
+            try
+            {
+                string raw = await _customAudioView.CoreWebView2.ExecuteScriptAsync(
+                    "(function(){return window.tlBgm?window.tlBgm.state():null;})()");
+                if (string.IsNullOrEmpty(raw) || raw == "null") return;
+                JavaScriptSerializer jss = new JavaScriptSerializer();
+                Dictionary<string, object> d = jss.DeserializeObject(raw) as Dictionary<string, object>;
+                if (d == null) return;
+                object oc, od;
+                if (d.TryGetValue("cur", out oc) && oc != null) _customAudioCur = Convert.ToDouble(oc);
+                if (d.TryGetValue("dur", out od) && od != null) _customAudioDur = Convert.ToDouble(od);
+                SyncMiniPlayerBgMusic();
+            }
+            catch { }
+        }
+
+        private void MiniPlayerAction(string cmd)
+        {
+            if (_mediaTab != null && _tabs.Contains(_mediaTab) && _mediaTab.Ready && !_mediaTab.View.IsDisposed)
+            {
+                HandleMediaCommandAsync(cmd, 0);
+                return;
+            }
+            if (_cfg.BgMusicEnabled || _bgMusicPausedByBar)
+            {
+                if (cmd == "play_pause")
+                {
+                    if (_cfg.BgMusicEnabled)
+                    {
+                        _cfg.BgMusicEnabled = false;
+                        _bgMusicPausedByBar = true;
+                        ApplyAnyBgMusic(false);
+                    }
+                    else
+                    {
+                        _cfg.BgMusicEnabled = true;
+                        _bgMusicPausedByBar = false;
+                        ApplyAnyBgMusic(true);
+                    }
+                    _cfg.Save();
+                    SyncMiniPlayerBgMusic();
+                }
+                else if (cmd == "prev" || cmd == "next")
+                {
+                    List<string> ids = GetAllBgMusicIds();
+                    if (ids.Count == 0) return;
+                    int delta = (cmd == "next") ? 1 : -1;
+                    int curIdx = 0;
+                    for (int i = 0; i < ids.Count; i++)
+                        if (string.Equals(ids[i], _cfg.BgMusicTrack, StringComparison.OrdinalIgnoreCase))
+                        { curIdx = i; break; }
+                    int nextIdx = (curIdx + delta + ids.Count) % ids.Count;
+                    _cfg.BgMusicTrack = ids[nextIdx];
+                    _customAudioCur = 0;
+                    _customAudioDur = 0;
+                    _cfg.BgMusicEnabled = true;
+                    _bgMusicPausedByBar = false;
+                    _cfg.Save();
+                    ApplyAnyBgMusic(true);
+                    SyncMiniPlayerBgMusic();
+                }
+                else if (cmd == "open_tab")
+                {
+                    OpenSettings();
+                }
+            }
+        }
+
+        private void SyncMiniPlayerBgMusic()
+        {
+            if (_miniPlayer == null || IsDisposed) return;
+            if (_mediaTab != null && _tabs.Contains(_mediaTab) && !_mediaDismissed) return;
+            // Мини-плеер в верхней панели показываем только для вкладок с медиа, НЕ для фоновой музыки
+            _miniPlayer.UpdateState(_cfg.IsDark, _cfg.AccentColor, "", "", "", 0, 0, false, false);
+            if (_miniPlayerWasVis)
+            {
+                _miniPlayerWasVis = false;
+                LayoutSearchRow();
+            }
+        }
+
         private void PushMediaInactive()
         {
             _mediaIsVideo = false;
             UndockMediaStage(true);
+            SyncMiniPlayerBgMusic();
             if (!_homeReady || _homeView == null || _homeView.IsDisposed) return;
             try
             {
@@ -3211,8 +3555,9 @@ namespace TerraLume
 
         private async void PollActiveMediaTabAsync()
         {
-            if (_closing || IsDisposed || _mediaPollBusy || !_homeReady || _homeView == null || _homeView.IsDisposed)
+            if (_closing || IsDisposed || _mediaPollBusy)
                 return;
+            bool homeVis = (_homeReady && _homeView != null && !_homeView.IsDisposed && _homeView.Visible);
 
             // Ищем активную вкладку со звуком (Яндекс Музыка, YouTube, VK и т.д.)
             if (_mediaTab != null && (!_tabs.Contains(_mediaTab) || !_mediaTab.Ready || _mediaTab.View.IsDisposed))
@@ -3227,7 +3572,7 @@ namespace TerraLume
                 try { curPlaying = _mediaTab.View.CoreWebView2.IsDocumentPlayingAudio; } catch { curPlaying = false; }
             }
             // Если текущая медиа-вкладка уже пристыкована с видео и просто стоит на паузе — не отпускаем её
-            bool keepDockedPaused = (_mediaTab != null && _mediaIsVideo && _stageDockedTab == _mediaTab && !_mediaDismissed && _homeView.Visible);
+            bool keepDockedPaused = (_mediaTab != null && _mediaIsVideo && _stageDockedTab == _mediaTab && !_mediaDismissed && homeVis);
             if (!curPlaying && !keepDockedPaused)
             {
                 for (int i = 0; i < _tabs.Count; i++)
@@ -3251,34 +3596,21 @@ namespace TerraLume
                 }
             }
 
-            if (_mediaTab == null || _mediaDismissed || !_homeView.Visible)
+            if (_mediaTab == null || _mediaDismissed)
             {
                 UndockMediaStage(true);
-                if (_mediaTab == null || _mediaDismissed)
-                    PushMediaInactive();
+                PushMediaInactive();
                 return;
             }
+            if (!homeVis)
+                UndockMediaStage(true);
 
             BrowserTab target = _mediaTab;
             _mediaPollBusy = true;
             try
             {
-                string probe = "(function(){try{"
-                    + "var ms=navigator.mediaSession&&navigator.mediaSession.metadata;"
-                    + "var t=ms&&ms.title?ms.title:'';"
-                    + "var ar=ms&&ms.artist?ms.artist:'';"
-                    + "var img='';if(ms&&ms.artwork&&ms.artwork.length){img=ms.artwork[ms.artwork.length-1].src||'';}"
-                    + "var els=document.querySelectorAll('audio,video');var best=null;"
-                    + "for(var i=0;i<els.length;i++){var e=els[i];if(!e.paused&&e.readyState>0){best=e;break;}if(!best||(isFinite(e.duration)&&e.duration>(best.duration||0)))best=e;}"
-                    + "window.__tlActiveVid=(best&&best.tagName==='VIDEO')?best:null;"
-                    + "var cur=best?(best.currentTime||0):0;var dur=(best&&isFinite(best.duration))?best.duration:0;var vol=best?(typeof best.volume==='number'?best.volume:1):1;var paused=best?!!best.paused:true;"
-                    + "var isVid=!!(best&&best.tagName==='VIDEO'&&best.videoWidth>0&&best.videoHeight>0);"
-                    + "if(isVid&&!img){try{var pt=best.getAttribute('poster')||'';if(pt)img=new URL(pt,location.href).href;else{var ym=location.href.match(/(?:youtube\\.com\\/(?:watch\\?.*v=|shorts\\/)|youtu\\.be\\/)([A-Za-z0-9_-]{11})/i);if(ym)img='https://i.ytimg.com/vi/'+ym[1]+'/mqdefault.jpg';}}catch(_){}}"
-                    + "if(!t){t=(document.title||'').replace(/\\s*[—–\\-|]\\s*(Яндекс Музыка|Yandex Music|YouTube|Spotify|VK.*|SoundCloud)$/i,'').trim();}"
-                    + "return {title:t,artist:ar,artwork:img,isVideo:isVid,cur:cur,dur:dur,vol:vol,paused:paused,hasEl:!!best};"
-                    + "}catch(_){return null;}})()";
-                string raw = await target.View.CoreWebView2.ExecuteScriptAsync(probe);
-                if (_closing || IsDisposed || _mediaTab != target || !_homeReady || _homeView == null || _homeView.IsDisposed)
+                string raw = await target.View.CoreWebView2.ExecuteScriptAsync(MiniPlayerBar.MediaProbeScript);
+                if (_closing || IsDisposed || _mediaTab != target)
                     return;
                 if (string.IsNullOrEmpty(raw) || raw == "null")
                 {
@@ -3312,6 +3644,20 @@ namespace TerraLume
                 if (info.TryGetValue("vol", out oVol) && oVol != null) try { vol = Convert.ToDouble(oVol); } catch { }
 
                 string siteLabel = GetMediaSiteLabel(target.LogicalUrl);
+                string dispTitle = string.IsNullOrEmpty(title) ? target.Title : title;
+                if (_miniPlayer != null && !_miniPlayer.IsDisposed)
+                {
+                    _miniPlayer.UpdateState(_cfg.IsDark, _cfg.AccentColor, dispTitle, string.IsNullOrEmpty(artist) ? siteLabel : artist, artwork, cur, dur, playingNow, false);
+                    bool wantVis = _miniPlayer.HasContent;
+                    if (wantVis != _miniPlayerWasVis)
+                    {
+                        _miniPlayerWasVis = wantVis;
+                        LayoutSearchRow();
+                    }
+                }
+
+                if (!homeVis) return;
+
                 _stageSiteLabel = siteLabel;
                 if (_stageHdrLbl != null && !_stageHdrLbl.IsDisposed)
                     _stageHdrLbl.Text = "⠿  " + siteLabel + " · Открыть вкладку ↗";
@@ -3326,10 +3672,10 @@ namespace TerraLume
                 payload["playing"] = playingNow;
                 payload["muted"] = isMuted;
                 payload["isVideo"] = isVideo;
-                payload["title"] = string.IsNullOrEmpty(title) ? target.Title : title;
+                payload["title"] = dispTitle;
                 payload["artist"] = artist;
                 payload["artwork"] = artwork;
-                payload["site"] = GetMediaSiteLabel(target.LogicalUrl);
+                payload["site"] = siteLabel;
                 payload["cur"] = cur;
                 payload["dur"] = dur;
                 payload["vol"] = vol;
@@ -3931,7 +4277,7 @@ namespace TerraLume
             else if (cmd == "seek")
             {
                 string fStr = Math.Max(0.0, Math.Min(1.0, val)).ToString("0.####", System.Globalization.CultureInfo.InvariantCulture);
-                js = "(function(){var els=document.querySelectorAll('audio,video');for(var i=0;i<els.length;i++){var e=els[i];if(isFinite(e.duration)&&e.duration>0){e.currentTime=e.duration*" + fStr + ";return;}}})();";
+                js = MiniPlayerBar.BuildSeekScript(fStr);
             }
             else if (cmd == "volume")
             {
@@ -4037,7 +4383,10 @@ namespace TerraLume
 
             int centerLimit = Math.Min(_readerBtn.Left, showEmail ? _avatarEmailLbl.Left : _readerBtn.Left);
             int maxLeft = Math.Max(0, centerLimit - 116 - 20);
-            int compactW = Math.Min(320, maxLeft);
+            bool showMini = (_miniPlayer != null && _miniPlayer.HasContent && maxLeft >= 320);
+            int miniW = showMini ? Math.Min(330, Math.Max(215, maxLeft - 140)) : 0;
+            int addrMax = showMini ? Math.Max(0, maxLeft - miniW - 10) : maxLeft;
+            int compactW = Math.Min(320, addrMax);
             _addrWrap.Visible = (compactW >= 110);
             if (_addrWrap.Visible)
             {
@@ -4047,6 +4396,16 @@ namespace TerraLume
                 _addressBar.Location = new Point(16, (h - _addressBar.Height) / 2);
                 _addressBar.Width = Math.Max(40, compactW - 32);
                 _addrWrap.Invalidate();
+            }
+            if (_miniPlayer != null)
+            {
+                _miniPlayer.Visible = showMini && _addrWrap.Visible;
+                if (_miniPlayer.Visible)
+                {
+                    int mh = 44;
+                    _miniPlayer.Location = new Point(_addrWrap.Right + 10, (barH - mh) / 2);
+                    _miniPlayer.Size = new Size(miniW, mh);
+                }
             }
         }
 
@@ -5005,6 +5364,7 @@ namespace TerraLume
                         core.AddWebResourceRequestedFilter("*", filterContexts[fi]);
 
                     var _initAb = SyncAdBlockEarlyScriptAsync(tab);
+                    var _initMp = core.AddScriptToExecuteOnDocumentCreatedAsync(MiniPlayerBar.MediaProbeInitScript);
 
                     core.WebResourceRequested += delegate (object s, CoreWebView2WebResourceRequestedEventArgs args)
                     {
@@ -5068,6 +5428,7 @@ namespace TerraLume
                             }
                         }
                         catch { }
+                        SyncTabAudioIndicator(tab);
                         PollActiveMediaTabAsync();
                     }));
                 };
@@ -5077,6 +5438,7 @@ namespace TerraLume
                     BeginInvoke((Action)(delegate
                     {
                         if (_closing || tab.View.IsDisposed || !tab.Ready) return;
+                        SyncTabAudioIndicator(tab);
                         if (_mediaTab == tab) PollActiveMediaTabAsync();
                     }));
                 };
@@ -5855,6 +6217,7 @@ namespace TerraLume
             UpdateAdBlockBtn();
             UpdateReaderBtn();
             UpdateTranslateBtn();
+            SyncMiniPlayerBgMusic();
             if (_passwordsBtn != null) _passwordsBtn.Invalidate();
         }
 
@@ -5885,6 +6248,35 @@ namespace TerraLume
             }
             int next = Math.Min(index, _tabs.Count - 1);
             SelectTab(next);
+        }
+
+        private void ToggleTabMute(int index)
+        {
+            if (index < 0 || index >= _tabs.Count) return;
+            BrowserTab tab = _tabs[index];
+            if (tab == null || !tab.Ready || tab.View == null || tab.View.IsDisposed) return;
+            try
+            {
+                tab.View.CoreWebView2.IsMuted = !tab.View.CoreWebView2.IsMuted;
+                SyncTabAudioIndicator(tab);
+            }
+            catch { }
+        }
+
+        private void SyncTabAudioIndicator(BrowserTab tab)
+        {
+            if (tab == null || _closing || IsDisposed) return;
+            int idx = _tabs.IndexOf(tab);
+            if (idx < 0 || !tab.Ready || tab.View == null || tab.View.IsDisposed) return;
+            bool playing = false;
+            bool muted = false;
+            try
+            {
+                playing = tab.View.CoreWebView2.IsDocumentPlayingAudio;
+                muted = tab.View.CoreWebView2.IsMuted;
+            }
+            catch { }
+            _tabStrip.SetTabAudio(idx, playing, muted);
         }
 
         private void OnTabRightClicked(int index, Point pt)
@@ -6427,7 +6819,12 @@ namespace TerraLume
                     if (reloadInternalTabs && t.LogicalUrl.StartsWith("terralume://", StringComparison.OrdinalIgnoreCase))
                     {
                         if (t.LogicalUrl.StartsWith(SettingsUrl, StringComparison.OrdinalIgnoreCase))
+                        {
                             t.View.CoreWebView2.NavigateToString(SearchEngine.RenderSettingsHtml(_cfg, settingsSection, customTab));
+                            SearchEngine.PendingSettingsScrollY = 0;
+                            SearchEngine.PendingSeasonOpen = false;
+                            SearchEngine.PendingSeasonTab = "";
+                        }
                         else
                             NavigateTab(t, t.LogicalUrl);
                     }
@@ -7045,6 +7442,13 @@ namespace TerraLume
                 if (sec != "general" && sec != "custom") sec = "custom";
                 object ctabObj;
                 string ctab = msg.TryGetValue("ctab", out ctabObj) ? (Convert.ToString(ctabObj) ?? "themes") : "themes";
+                object syObj, sfObj, stObj;
+                if (msg.TryGetValue("sy", out syObj) && syObj != null)
+                    try { SearchEngine.PendingSettingsScrollY = Math.Max(0, Convert.ToInt32(syObj)); } catch { SearchEngine.PendingSettingsScrollY = 0; }
+                if (msg.TryGetValue("sfopen", out sfObj) && sfObj != null)
+                    try { SearchEngine.PendingSeasonOpen = Convert.ToInt32(sfObj) != 0; } catch { SearchEngine.PendingSeasonOpen = false; }
+                if (msg.TryGetValue("seatab", out stObj) && stObj != null)
+                    SearchEngine.PendingSeasonTab = Convert.ToString(stObj) ?? "";
 
                 if (action == "check_update")
                 {
@@ -7108,6 +7512,88 @@ namespace TerraLume
                             sourceTab.View.CoreWebView2.ExecuteScriptAsync("showToast('В буфере нет корректной темы JSON');");
                     }
                     catch { }
+                    return;
+                }
+                if (action == "bgm_add_file")
+                {
+                    BeginInvoke((Action)(delegate
+                    {
+                        using (OpenFileDialog dlg = new OpenFileDialog())
+                        {
+                            dlg.Title = "Выберите аудиофайл для фоновой музыки";
+                            dlg.Filter = "Аудиофайлы|*.mp3;*.wav;*.m4a;*.aac;*.ogg;*.flac;*.opus;*.webm;*.wma";
+                            dlg.Multiselect = true;
+                            if (dlg.ShowDialog(this) == DialogResult.OK)
+                            {
+                                CustomMusicTrack last = null;
+                                for (int fi = 0; fi < dlg.FileNames.Length; fi++)
+                                {
+                                    CustomMusicTrack added = CustomMusicStore.AddFile(dlg.FileNames[fi]);
+                                    if (added != null) last = added;
+                                }
+                                if (last != null)
+                                {
+                                    _cfg.BgMusicTrack = last.Id;
+                                    _cfg.BgMusicEnabled = true;
+                                    _bgMusicPausedByBar = false;
+                                    _customAudioCur = 0; _customAudioDur = 0;
+                                    _cfg.Save();
+                                    ApplyAnyBgMusic(true);
+                                    SyncMiniPlayerBgMusic();
+                                    ApplyThemeToUI(true, "custom", "music");
+                                }
+                            }
+                        }
+                    }));
+                    return;
+                }
+                if (action == "bgm_add_url")
+                {
+                    object oUrl, oTitle;
+                    string u = msg.TryGetValue("url", out oUrl) ? (Convert.ToString(oUrl) ?? "").Trim() : "";
+                    string t = msg.TryGetValue("title", out oTitle) ? (Convert.ToString(oTitle) ?? "").Trim() : "";
+                    CustomMusicTrack added = CustomMusicStore.AddUrl(u, t);
+                    if (added != null)
+                    {
+                        _cfg.BgMusicTrack = added.Id;
+                        _cfg.BgMusicEnabled = true;
+                        _bgMusicPausedByBar = false;
+                        _customAudioCur = 0; _customAudioDur = 0;
+                        _cfg.Save();
+                        ApplyAnyBgMusic(true);
+                        SyncMiniPlayerBgMusic();
+                        ApplyThemeToUI(true, "custom", "music");
+                    }
+                    else
+                    {
+                        BeginInvoke((Action)(delegate
+                        {
+                            MessageBox.Show(this, "Укажите корректную прямую ссылку (http:// или https://).", AppName, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        }));
+                    }
+                    return;
+                }
+                if (action == "bgm_remove")
+                {
+                    object oId;
+                    string id = msg.TryGetValue("id", out oId) ? (Convert.ToString(oId) ?? "").Trim() : "";
+                    if (!string.IsNullOrEmpty(id))
+                    {
+                        bool wasCurrent = string.Equals(_cfg.BgMusicTrack, id, StringComparison.OrdinalIgnoreCase);
+                        CustomMusicStore.Remove(id);
+                        if (wasCurrent)
+                        {
+                            _customAudioLoadedId = "";
+                            _customAudioCur = 0; _customAudioDur = 0;
+                            _cfg.BgMusicTrack = "aurora";
+                            _cfg.BgMusicEnabled = false;
+                            _bgMusicPausedByBar = false;
+                            _cfg.Save();
+                            ApplyAnyBgMusic(false);
+                            SyncMiniPlayerBgMusic();
+                        }
+                        ApplyThemeToUI(true, "custom", "music");
+                    }
                     return;
                 }
                 if (action == "pick_wallpaper")
@@ -7367,24 +7853,43 @@ namespace TerraLume
                     else if (key == "bg_music_enabled")
                     {
                         _cfg.BgMusicEnabled = Convert.ToBoolean(valObj);
-                        BgMusicEngine.Apply(_cfg.BgMusicEnabled, _cfg.BgMusicTrack, _cfg.BgMusicVolume);
+                        _bgMusicPausedByBar = false;
+                        ApplyAnyBgMusic(_cfg.BgMusicEnabled);
+                        SyncMiniPlayerBgMusic();
+                        _cfg.Save();
+                        string lbl = CustomMusicStore.IsCustomId(_cfg.BgMusicTrack) && CustomMusicStore.Get(_cfg.BgMusicTrack) != null
+                            ? CustomMusicStore.Get(_cfg.BgMusicTrack).Title
+                            : BgMusicCatalog.Get(_cfg.BgMusicTrack).Title;
+                        JavaScriptSerializer bjs = new JavaScriptSerializer();
+                        try { sourceTab.View.CoreWebView2.ExecuteScriptAsync("if(window.tlSyncBgm)window.tlSyncBgm(" + (_cfg.BgMusicEnabled ? "true" : "false") + "," + bjs.Serialize(_cfg.BgMusicTrack) + "," + bjs.Serialize(lbl) + ");"); } catch { }
+                        return;
                     }
                     else if (key == "bg_music_track")
                     {
-                        string mt = Convert.ToString(valObj).ToLowerInvariant();
-                        if (BgMusicCatalog.IsValid(mt))
+                        string mt = (Convert.ToString(valObj) ?? "").Trim();
+                        if (BgMusicCatalog.IsValid(mt) || (CustomMusicStore.IsCustomId(mt) && CustomMusicStore.Get(mt) != null))
                         {
                             _cfg.BgMusicTrack = mt;
                             _cfg.BgMusicEnabled = true;
-                            BgMusicEngine.Apply(true, _cfg.BgMusicTrack, _cfg.BgMusicVolume);
+                            _bgMusicPausedByBar = false;
+                            _customAudioCur = 0; _customAudioDur = 0;
+                            ApplyAnyBgMusic(true);
+                            SyncMiniPlayerBgMusic();
+                            _cfg.Save();
+                            string lbl = CustomMusicStore.IsCustomId(_cfg.BgMusicTrack) && CustomMusicStore.Get(_cfg.BgMusicTrack) != null
+                                ? CustomMusicStore.Get(_cfg.BgMusicTrack).Title
+                                : BgMusicCatalog.Get(_cfg.BgMusicTrack).Title;
+                            JavaScriptSerializer bjs = new JavaScriptSerializer();
+                            try { sourceTab.View.CoreWebView2.ExecuteScriptAsync("if(window.tlSyncBgm)window.tlSyncBgm(true," + bjs.Serialize(_cfg.BgMusicTrack) + "," + bjs.Serialize(lbl) + ");"); } catch { }
                         }
+                        return;
                     }
                     else if (key == "bg_music_volume")
                     {
                         int mv = Convert.ToInt32(valObj);
                         if (mv < 0) mv = 0; if (mv > 100) mv = 100;
                         _cfg.BgMusicVolume = mv;
-                        BgMusicEngine.SetVolume(mv);
+                        SetAnyBgMusicVolume(mv);
                         _cfg.Save();
                         return;
                     }
@@ -8257,6 +8762,10 @@ namespace TerraLume
             {
                 _isOpen = false;
                 _lastHideUtc = DateTime.UtcNow;
+                if ((ContainsFocus || Form.ActiveForm == this) && Owner != null && !Owner.IsDisposed && Owner.Visible)
+                {
+                    try { Owner.Activate(); } catch { }
+                }
                 Visible = false;
                 Opacity = 1.0;
             }
@@ -8295,8 +8804,9 @@ namespace TerraLume
             Opacity = 0.15;
             Location = new Point(_targetX, _targetY - 7);
             _isOpen = true;
+            if (owner != null && Owner != owner) Owner = owner;
             if (!Visible)
-                Show(owner);
+                Show();
             Activate();
             Invalidate();
             _animTimer.Start();

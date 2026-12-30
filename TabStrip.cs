@@ -12,12 +12,15 @@ namespace TerraLume
         public Image Favicon = null;
         public double OpenProgress = 1.0;
         public long OpenStartMs = 0;
+        public bool IsPlayingAudio = false;
+        public bool IsMuted = false;
     }
 
     internal sealed class TabStrip : Control
     {
         public event Action<int> TabSelected;
         public event Action<int> TabCloseRequested;
+        public event Action<int> TabMuteToggleRequested;
         public event Action<int, Point> TabRightClicked;
         public event Action NewTabRequested;
         public event Action HomeLogoClicked;
@@ -32,6 +35,8 @@ namespace TerraLume
         private int _selectedIndex = -1;
         private int _hoverTab = -1;
         private int _hoverClose = -1;
+        private int _hoverAudio = -1;
+        private long _lastEqPaintMs = 0;
         private bool _hoverPlus = false;
         private bool _hoverLogo = false;
         private bool _homeActive = false;
@@ -145,7 +150,8 @@ namespace TerraLume
         private void OnAnimTick(object sender, EventArgs e)
         {
             long nowMs = _animSw.ElapsedMilliseconds;
-            bool anyActive = false;
+            bool hasOpening = false;
+            bool hasAudio = false;
             for (int i = 0; i < _tabs.Count; i++)
             {
                 TabInfo t = _tabs[i];
@@ -159,13 +165,28 @@ namespace TerraLume
                     else
                     {
                         t.OpenProgress = Math.Max(0.0, p);
-                        anyActive = true;
+                        hasOpening = true;
                     }
                 }
+                if (t.IsPlayingAudio && !t.IsMuted)
+                    hasAudio = true;
             }
-            Invalidate();
-            if (!anyActive)
+            if (hasOpening)
+            {
+                Invalidate();
+            }
+            else if (hasAudio)
+            {
+                if (nowMs - _lastEqPaintMs >= 33)
+                {
+                    _lastEqPaintMs = nowMs;
+                    Invalidate();
+                }
+            }
+            else
+            {
                 _animTimer.Stop();
+            }
         }
 
         public int SelectedIndex { get { return _selectedIndex; } }
@@ -215,6 +236,20 @@ namespace TerraLume
             }
         }
 
+        public void SetTabAudio(int index, bool isPlaying, bool isMuted)
+        {
+            if (index >= 0 && index < _tabs.Count)
+            {
+                TabInfo t = _tabs[index];
+                if (t.IsPlayingAudio == isPlaying && t.IsMuted == isMuted) return;
+                t.IsPlayingAudio = isPlaying;
+                t.IsMuted = isMuted;
+                if (isPlaying && !isMuted && !_animTimer.Enabled)
+                    _animTimer.Start();
+                Invalidate();
+            }
+        }
+
         public void RemoveTab(int index)
         {
             if (index >= 0 && index < _tabs.Count)
@@ -229,6 +264,7 @@ namespace TerraLume
                     _selectedIndex = _tabs.Count - 1;
                 _hoverTab = -1;
                 _hoverClose = -1;
+                _hoverAudio = -1;
                 Invalidate();
             }
         }
@@ -286,6 +322,12 @@ namespace TerraLume
         {
             int s = 18;
             return new Rectangle(tabRect.Right - s - 7, tabRect.Y + (tabRect.Height - s) / 2, s, s);
+        }
+
+        private static Rectangle GetAudioRect(Rectangle tabRect, Rectangle closeRect)
+        {
+            int s = 18;
+            return new Rectangle(closeRect.Left - s - 2, tabRect.Y + (tabRect.Height - s) / 2, s, s);
         }
 
         private static GraphicsPath TopRoundedRect(Rectangle r, int rad)
@@ -368,6 +410,8 @@ namespace TerraLume
                 }
 
                 Rectangle cr = GetCloseRect(r);
+                bool showAudio = (_tabs[i].IsPlayingAudio || _tabs[i].IsMuted) && (!animating || r.Width >= 72) && r.Width >= 68;
+                Rectangle ar = showAudio ? GetAudioRect(r, cr) : Rectangle.Empty;
                 int textLeft = r.X + 12;
                 Image fav = _showFavicons ? _tabs[i].Favicon : null;
                 if (fav != null && (!animating || r.Width >= 42))
@@ -380,9 +424,10 @@ namespace TerraLume
                     g.InterpolationMode = prevMode;
                     textLeft = iconRect.Right + 7;
                 }
+                int textRight = showAudio ? (ar.Left - 3) : (cr.Left - 4);
                 if (!animating || r.Width >= 56)
                 {
-                    Rectangle textRect = new Rectangle(textLeft, r.Y, Math.Max(10, cr.Left - textLeft - 4), r.Height);
+                    Rectangle textRect = new Rectangle(textLeft, r.Y, Math.Max(10, textRight - textLeft), r.Height);
                     Color baseTxt = active ? _textActive : _textInactive;
                     Color txtCol = animating ? BlendColor(_bgActive, baseTxt, ease) : baseTxt;
                     TextRenderer.DrawText(
@@ -392,6 +437,67 @@ namespace TerraLume
                         textRect,
                         txtCol,
                         TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                }
+
+                // Индикатор звука / анимированный эквалайзер на играющей вкладке
+                if (showAudio)
+                {
+                    if (i == _hoverAudio)
+                    {
+                        using (SolidBrush abr = new SolidBrush(_closeHover))
+                            g.FillEllipse(abr, ar);
+                    }
+                    int acx = ar.X + ar.Width / 2;
+                    int acy = ar.Y + ar.Height / 2;
+                    if (_tabs[i].IsMuted)
+                    {
+                        Color mCol = (i == _hoverAudio || active) ? _textActive : _textInactive;
+                        using (Pen mp = new Pen(mCol, 1.35f))
+                        {
+                            mp.StartCap = LineCap.Round;
+                            mp.EndCap = LineCap.Round;
+                            // Мини-динамик
+                            using (SolidBrush mb = new SolidBrush(mCol))
+                            {
+                                Point[] spk = new Point[]
+                                {
+                                    new Point(acx - 5, acy - 2),
+                                    new Point(acx - 2, acy - 2),
+                                    new Point(acx + 1, acy - 5),
+                                    new Point(acx + 1, acy + 5),
+                                    new Point(acx - 2, acy + 2),
+                                    new Point(acx - 5, acy + 2)
+                                };
+                                g.FillPolygon(mb, spk);
+                            }
+                            // Перечёркивание
+                            g.DrawLine(mp, acx + 3, acy - 2.5f, acx + 6, acy + 2.5f);
+                            g.DrawLine(mp, acx + 6, acy - 2.5f, acx + 3, acy + 2.5f);
+                        }
+                    }
+                    else
+                    {
+                        double sec = _animSw.ElapsedMilliseconds / 1000.0;
+                        float phaseOff = i * 1.1f;
+                        // 3 плавных столбика эквалайзера в акцентном цвете темы
+                        float h1 = 3.2f + 7.2f * (float)(0.5 + 0.5 * Math.Sin(sec * 7.8 + phaseOff));
+                        float h2 = 4.0f + 8.0f * (float)(0.5 + 0.5 * Math.Sin(sec * 9.4 + 2.1 + phaseOff));
+                        float h3 = 3.0f + 6.8f * (float)(0.5 + 0.5 * Math.Sin(sec * 6.9 + 4.0 + phaseOff));
+                        float[] hs = new float[] { h1, h2, h3 };
+                        float[] xs = new float[] { acx - 4.0f, acx, acx + 4.0f };
+                        Color eqCol = active ? _textActive : BlendColor(_textActive, _textInactive, 0.25);
+                        if (i == _hoverAudio) eqCol = _textActive;
+                        using (Pen eqPen = new Pen(eqCol, 2.2f))
+                        {
+                            eqPen.StartCap = LineCap.Round;
+                            eqPen.EndCap = LineCap.Round;
+                            for (int bi = 0; bi < 3; bi++)
+                            {
+                                float half = hs[bi] * 0.5f;
+                                g.DrawLine(eqPen, xs[bi], acy - half, xs[bi], acy + half);
+                            }
+                        }
+                    }
                 }
 
                 if (!animating || r.Width >= 48)
@@ -515,6 +621,7 @@ namespace TerraLume
 
             int newTab = -1;
             int newClose = -1;
+            int newAudio = -1;
             int newWinBtn = -1;
             for (int b = 0; b < 3; b++)
             {
@@ -531,8 +638,11 @@ namespace TerraLume
                     if (rects[i].Contains(e.Location))
                     {
                         newTab = i;
-                        if (GetCloseRect(rects[i]).Contains(e.Location))
+                        Rectangle cr = GetCloseRect(rects[i]);
+                        if (cr.Contains(e.Location))
                             newClose = i;
+                        else if ((_tabs[i].IsPlayingAudio || _tabs[i].IsMuted) && rects[i].Width >= 68 && GetAudioRect(rects[i], cr).Contains(e.Location))
+                            newAudio = i;
                         break;
                     }
                 }
@@ -540,14 +650,15 @@ namespace TerraLume
             bool newLogo = (newWinBtn < 0) && GetLogoRect().Contains(e.Location);
             bool newPlus = _showNewTabBtn && (newWinBtn < 0 && !newLogo) && GetPlusRect(rects).Contains(e.Location);
 
-            if (newTab != _hoverTab || newClose != _hoverClose || newPlus != _hoverPlus || newWinBtn != _hoverWinBtn || newLogo != _hoverLogo)
+            if (newTab != _hoverTab || newClose != _hoverClose || newAudio != _hoverAudio || newPlus != _hoverPlus || newWinBtn != _hoverWinBtn || newLogo != _hoverLogo)
             {
                 _hoverTab = newTab;
                 _hoverClose = newClose;
+                _hoverAudio = newAudio;
                 _hoverPlus = newPlus;
                 _hoverWinBtn = newWinBtn;
                 _hoverLogo = newLogo;
-                Cursor = (newPlus || newClose >= 0 || newLogo) ? Cursors.Hand : Cursors.Default;
+                Cursor = (newPlus || newClose >= 0 || newAudio >= 0 || newLogo) ? Cursors.Hand : Cursors.Default;
                 Invalidate();
             }
         }
@@ -557,6 +668,7 @@ namespace TerraLume
             base.OnMouseLeave(e);
             _hoverTab = -1;
             _hoverClose = -1;
+            _hoverAudio = -1;
             _hoverPlus = false;
             _hoverLogo = false;
             _hoverWinBtn = -1;
@@ -594,9 +706,15 @@ namespace TerraLume
                 {
                     if (rects[i].Contains(e.Location))
                     {
-                        if (GetCloseRect(rects[i]).Contains(e.Location))
+                        Rectangle cr = GetCloseRect(rects[i]);
+                        if (cr.Contains(e.Location))
                         {
                             if (TabCloseRequested != null) TabCloseRequested(i);
+                            return;
+                        }
+                        if ((_tabs[i].IsPlayingAudio || _tabs[i].IsMuted) && rects[i].Width >= 68 && GetAudioRect(rects[i], cr).Contains(e.Location))
+                        {
+                            if (TabMuteToggleRequested != null) TabMuteToggleRequested(i);
                             return;
                         }
                         _dragIndex = i;

@@ -60,7 +60,7 @@ $outApp = Join-Path $relDir "TerraLume.exe"
     (Join-Path $src "Program.cs") (Join-Path $src "AppSettings.cs") (Join-Path $src "AuthService.cs") `
     (Join-Path $src "FaviconResolver.cs") (Join-Path $src "Suggestions.cs") (Join-Path $src "PinnedBar.cs") `
     (Join-Path $src "SearchEngine.cs") (Join-Path $src "TabStrip.cs") (Join-Path $src "AiSidebar.cs") `
-    (Join-Path $src "VpnProxy.cs") (Join-Path $src "AdBlocker.cs") (Join-Path $src "Antivirus.cs") (Join-Path $src "BgMusic.cs") (Join-Path $src "ReaderMode.cs") (Join-Path $src "PageTranslator.cs") (Join-Path $src "BrowserTools.cs") (Join-Path $src "SeasonWallpapers.cs") (Join-Path $src "AutoUpdater.cs") (Join-Path $src "ChatBackend.cs") `
+    (Join-Path $src "VpnProxy.cs") (Join-Path $src "AdBlocker.cs") (Join-Path $src "Antivirus.cs") (Join-Path $src "BgMusic.cs") (Join-Path $src "MiniPlayerBar.cs") (Join-Path $src "PopoverAnimator.cs") (Join-Path $src "ReaderMode.cs") (Join-Path $src "PageTranslator.cs") (Join-Path $src "BrowserTools.cs") (Join-Path $src "SeasonWallpapers.cs") (Join-Path $src "AutoUpdater.cs") (Join-Path $src "ChatBackend.cs") `
     (Join-Path $src "MainForm.cs")
 if ($LASTEXITCODE -ne 0) { throw "TerraLume.exe build failed" }
 
